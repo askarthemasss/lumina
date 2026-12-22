@@ -127,12 +127,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             height: min(800, max(minimum.height, visible.height - 80))
         ))
         window.setFrameAutosaveName("LuminaMainWindow")
-        if window.frame.width < minimum.width || window.frame.height < minimum.height {
-            window.setContentSize(NSSize(
-                width: min(1_240, max(minimum.width, visible.width - 80)),
-                height: min(800, max(minimum.height, visible.height - 80))
-            ))
-            window.center()
+        // Autosave may restore a frame from a larger display: clamp the
+        // restored frame into the current screen's visible area.
+        let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(origin: .zero, size: visible)
+        var frame = window.frame
+        frame.size.width = min(max(frame.width, minimum.width), screenFrame.width)
+        frame.size.height = min(max(frame.height, minimum.height), screenFrame.height)
+        frame.origin.x = min(max(frame.origin.x, screenFrame.minX), screenFrame.maxX - frame.width)
+        frame.origin.y = min(max(frame.origin.y, screenFrame.minY), screenFrame.maxY - frame.height)
+        if frame != window.frame {
+            window.setFrame(frame, display: false)
         }
         window.backgroundColor = .windowBackgroundColor
         return window
