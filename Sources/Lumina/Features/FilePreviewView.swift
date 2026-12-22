@@ -37,7 +37,7 @@ struct FilePreviewView: View {
                     .frame(width: 322)
             }
         }
-        .frame(minWidth: 920, idealWidth: 1_040, minHeight: 620, idealHeight: 740)
+        .frame(minWidth: 820, idealWidth: 1_040, minHeight: 560, idealHeight: 740)
         .background(Palette.canvas)
         .task {
             await reload()

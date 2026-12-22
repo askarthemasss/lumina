@@ -399,7 +399,7 @@ struct HomeView: View {
                     .padding(22)
             }
         }
-        .frame(width: 790, height: 760)
+        .frame(minWidth: 640, idealWidth: 790, minHeight: 520, idealHeight: 760)
         .background(Palette.canvas)
     }
 }

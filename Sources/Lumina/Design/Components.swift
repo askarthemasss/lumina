@@ -941,29 +941,6 @@ enum FileActions {
 
 // MARK: - Small controls
 
-struct CopyIconButton: View {
-    let text: String
-    var label: String = "Copy"
-    @State private var copied = false
-
-    var body: some View {
-        Button {
-            FileActions.copyText(text)
-            copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.4))
-                copied = false
-            }
-        } label: {
-            Label(copied ? "Copied" : label, systemImage: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 10.5, weight: .medium))
-                .labelStyle(.titleAndIcon)
-                .foregroundStyle(copied ? Color.green : Palette.secondary)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 struct TextLinkButton: View {
     let title: String
     var systemImage: String?

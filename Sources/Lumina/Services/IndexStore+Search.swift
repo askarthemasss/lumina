@@ -315,15 +315,6 @@ extension IndexStore {
         }
         return models
     }
-
-    func embeddedChunkCount(forModel model: String) throws -> Int {
-        let statement = try db.prepare("""
-            SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL AND embedding_model = ?
-            """)
-        statement.bind(1, model)
-        guard try statement.step() else { return 0 }
-        return statement.int(0)
-    }
 }
 
 private struct SemanticRow: Sendable {

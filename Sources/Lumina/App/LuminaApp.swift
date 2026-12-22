@@ -23,7 +23,7 @@ struct LuminaApp: App {
                     )
                 }
             }
-            .frame(width: 840, height: 700)
+            .frame(minWidth: 720, idealWidth: 840, minHeight: 560, idealHeight: 700)
         }
         .commands {
             LuminaCommands()
