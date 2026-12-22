@@ -275,13 +275,6 @@ actor IndexStore {
         }
     }
 
-    func bookmark(forFolderID id: Int64) throws -> Data? {
-        let statement = try db.prepare("SELECT bookmark FROM folders WHERE id = ?")
-        statement.bind(1, id)
-        guard try statement.step() else { return nil }
-        return statement.data(0)
-    }
-
     private static func folder(from statement: SQLiteStatement) -> IndexedFolder {
         let path = statement.string(1) ?? ""
         return IndexedFolder(
@@ -636,9 +629,5 @@ actor IndexStore {
             try db.execute("DELETE FROM folders;")
             try db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
         }
-    }
-
-    func checkpoint() throws {
-        try db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 }

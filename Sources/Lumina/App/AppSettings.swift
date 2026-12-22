@@ -275,11 +275,6 @@ final class AppSettings {
         save()
     }
 
-    func markWelcomeDismissed() {
-        snapshot.hasDismissedWelcome = true
-        save()
-    }
-
     func resetPreferences() {
         snapshot = .initial()
         save()

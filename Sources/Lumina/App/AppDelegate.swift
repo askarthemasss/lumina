@@ -114,12 +114,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
-        window.minSize = NSSize(width: 980, height: 640)
-        window.setContentSize(NSSize(width: 1_240, height: 800))
+        // Keep the minimum and first-launch sizes inside the visible screen
+        // so Lumina still fits smaller displays and split-screen halves.
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1_240, height: 800)
+        let minimum = NSSize(
+            width: min(900, max(640, visible.width - 40)),
+            height: min(600, max(480, visible.height - 40))
+        )
+        window.minSize = minimum
+        window.setContentSize(NSSize(
+            width: min(1_240, max(minimum.width, visible.width - 80)),
+            height: min(800, max(minimum.height, visible.height - 80))
+        ))
         window.setFrameAutosaveName("LuminaMainWindow")
-        if window.frame.width < 980 || window.frame.height < 640 {
-            window.setContentSize(NSSize(width: 1_240, height: 800))
-            window.center()
+        // Autosave may restore a frame from a larger display: clamp the
+        // restored frame into the current screen's visible area.
+        let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(origin: .zero, size: visible)
+        var frame = window.frame
+        frame.size.width = min(max(frame.width, minimum.width), screenFrame.width)
+        frame.size.height = min(max(frame.height, minimum.height), screenFrame.height)
+        frame.origin.x = min(max(frame.origin.x, screenFrame.minX), screenFrame.maxX - frame.width)
+        frame.origin.y = min(max(frame.origin.y, screenFrame.minY), screenFrame.maxY - frame.height)
+        if frame != window.frame {
+            window.setFrame(frame, display: false)
         }
         window.backgroundColor = .windowBackgroundColor
         return window
@@ -234,6 +252,12 @@ final class QuickSearchPanelController {
             panel.center()
             return
         }
+        // Shrink the fixed-size panel to fit smaller displays instead of
+        // letting it run off the right or bottom edge.
+        panel.setContentSize(NSSize(
+            width: min(780, max(480, visible.width - 40)),
+            height: min(520, max(360, visible.height - 40))
+        ))
         let size = panel.frame.size
         let x = visible.midX - size.width / 2
         let y = visible.maxY - size.height - 150

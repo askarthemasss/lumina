@@ -129,12 +129,6 @@ struct IndexedFile: Identifiable, Hashable, Sendable {
     }
 }
 
-struct FolderChoice: Identifiable, Hashable, Sendable {
-    let id: Int64
-    let name: String
-    let path: String
-}
-
 struct LibraryStats: Sendable, Equatable {
     var fileCount: Int = 0
     var folderCount: Int = 0
@@ -487,12 +481,6 @@ struct SetupSnapshot: Sendable, Equatable {
     }
 
     var isReady: Bool { isReachable && models.contains(where: { !$0.isEmbedding }) }
-}
-
-struct ModelSetupIssue: Identifiable, Sendable, Equatable {
-    let id: String
-    let title: String
-    let detail: String
 }
 
 // MARK: - Pull / progress

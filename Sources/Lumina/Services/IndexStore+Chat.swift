@@ -47,24 +47,6 @@ extension IndexStore {
         return results
     }
 
-    func conversation(id: Int64) throws -> Conversation? {
-        let statement = try db.prepare("""
-            SELECT c.id, c.title, c.mode, c.created_at, c.updated_at,
-                   (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id)
-            FROM conversations c WHERE c.id = ?
-            """)
-        statement.bind(1, id)
-        guard try statement.step() else { return nil }
-        return Conversation(
-            id: statement.int64(0),
-            title: statement.string(1) ?? "Conversation",
-            mode: ChatMode(rawValue: statement.string(2) ?? "") ?? .answer,
-            createdAt: Date(timeIntervalSince1970: statement.double(3)),
-            updatedAt: Date(timeIntervalSince1970: statement.double(4)),
-            messageCount: statement.int(5)
-        )
-    }
-
     func updateConversationTitle(id: Int64, title: String) throws {
         let statement = try db.prepare("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?")
         statement.bind(1, title)
@@ -135,14 +117,6 @@ extension IndexStore {
             createdAt: Date(timeIntervalSince1970: now),
             isError: isError
         )
-    }
-
-    func updateMessage(id: Int64, content: String, citations: [Citation]) throws {
-        let statement = try db.prepare("UPDATE messages SET content = ?, citations = ? WHERE id = ?")
-        statement.bind(1, content)
-        statement.bind(2, data: try? JSONEncoder().encode(citations))
-        statement.bind(3, id)
-        try statement.step()
     }
 
     private static func message(from statement: SQLiteStatement) -> ChatMessage {

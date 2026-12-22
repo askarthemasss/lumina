@@ -111,6 +111,9 @@ Lumina deliberately does not bundle models. They are large, they update independ
 
 ## Install and build
 
+> **No downloadable release yet.** Lumina is currently build-from-source only: there is no signed, notarized DMG to download. The release pipeline in this repository is ready, but publishing one is blocked on Apple Developer Program enrollment and the Developer ID signing/notarization credentials described in [`docs/RELEASING.md`](docs/RELEASING.md). Until then, use one of the source builds below; a locally built app is ad-hoc signed (or signed with your own team) and is for your own Mac.
+
+
 ### Xcode (canonical project)
 
 ```bash
