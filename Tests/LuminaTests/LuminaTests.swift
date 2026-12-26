@@ -1198,3 +1198,114 @@ struct ChatOwnershipTests {
         #expect(conversations.isEmpty)
     }
 }
+
+// MARK: - Indexing cancellation
+
+private actor SuspendedEmbeddingService: IndexingEmbeddingServing {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        if !released {
+            await withCheckedContinuation { continuation in waiter = continuation }
+        }
+        throw URLError(.cancelled)
+    }
+    func isWaiting() -> Bool { waiter != nil }
+    func release() {
+        released = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+private struct FailingEmbeddingService: IndexingEmbeddingServing {
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        throw InferenceError.invalidResponse("Synthetic model failure")
+    }
+}
+
+@Suite("Indexing cancellation")
+struct IndexingCancellationTests {
+    private let configuration = InferenceConfiguration(
+        runtime: .ollama, endpoint: "invalid-test-endpoint",
+        embeddingModel: "embeddinggemma", chatModel: "unused"
+    )
+
+    @Test("Cancellation in final file does not replace existing content or vectors")
+    func cancellationPreservesExistingFile() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaCancelTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceDirectory = directory.appendingPathComponent("Sources", isDirectory: true)
+        let thumbnails = directory.appendingPathComponent("Thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
+        let source = sourceDirectory.appendingPathComponent("Document.txt")
+        try "Replacement text for the synthetic fixture.".write(to: source, atomically: true, encoding: .utf8)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("index.sqlite"))
+        let folder = try await store.addFolder(path: sourceDirectory.path, bookmark: nil)
+        let input = FileWriteInput(
+            folderID: folder.id, path: source.path, name: source.lastPathComponent,
+            kind: .text, fileSize: 10, modifiedAt: Date(), pageCount: nil, duration: nil,
+            thumbnailPath: nil, featurePrint: nil, embeddingModel: "embeddinggemma"
+        )
+        let id = try await store.saveFile(input, chunks: [
+            ChunkWriteInput(index: 0, text: "Existing vector-backed passage.",
+                            locator: ContentLocator(), embedding: [1, 0])
+        ])
+        let service = SuspendedEmbeddingService()
+        defer { Task { await service.release() } }
+        let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails, embeddingService: service)
+        let task = Task {
+            await engine.run(folders: [folder], options: .default, configuration: configuration, force: true)
+        }
+        var waiting = false
+        for _ in 0..<300 {
+            if await service.isWaiting() { waiting = true; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        task.cancel()
+        await service.release()
+        let summary = await task.value
+        try #require(waiting)
+        #expect(summary.cancelled)
+        #expect(summary.processed == 0)
+        let progress = await engine.snapshot()
+        #expect(progress.phase == .cancelled)
+        let chunks = try await store.chunks(forFileID: id)
+        #expect(chunks.map(\.text) == ["Existing vector-backed passage."])
+        let stats = try await store.stats()
+        #expect(stats.embeddedChunkCount == 1)
+    }
+
+    @Test("Model failure still saves keyword-indexed text")
+    func embeddingOutageFallsBackToKeywordIndex() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaOutageTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceDirectory = directory.appendingPathComponent("Sources", isDirectory: true)
+        let thumbnails = directory.appendingPathComponent("Thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
+        try "Fallback searchable text.".write(to: sourceDirectory.appendingPathComponent("Notes.txt"),
+                                             atomically: true, encoding: .utf8)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("index.sqlite"))
+        let folder = try await store.addFolder(path: sourceDirectory.path, bookmark: nil)
+        let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails,
+                                    embeddingService: FailingEmbeddingService())
+        let summary = await engine.run(folders: [folder], options: .default,
+                                       configuration: configuration, force: true)
+        #expect(!summary.cancelled)
+        #expect(summary.processed == 1)
+        #expect(!summary.warnings.isEmpty)
+        let hits = try await store.keywordSearch(query: "searchable", filters: SearchFilters())
+        #expect(hits.count == 1)
+        let stats = try await store.stats()
+        #expect(stats.embeddedChunkCount == 0)
+    }
+}
