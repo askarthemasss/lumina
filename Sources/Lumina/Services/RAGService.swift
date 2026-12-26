@@ -55,20 +55,9 @@ actor RAGService: RAGServing {
             return RAGRequest(sources: [], citations: [], messages: [], warning: outcome.warning)
         }
 
-        let sources = outcome.hits
-        var contextBlocks: [String] = []
-        var consumed = 0
-        let maxContextCharacters = 9_000
-
-        for (index, hit) in sources.enumerated() {
-            var header = "[\(index + 1)] \(hit.file.name)"
-            if let page = hit.locator.page { header += " — page \(page)" }
-            if let time = hit.locator.timeStart { header += " — \(ContentLocator.timecode(time))" }
-            if let line = hit.locator.line { header += " — line \(line)" }
-            let block = header + "\n" + hit.fullText
-            if consumed + block.count > maxContextCharacters, index > 0 { break }
-            contextBlocks.append(block)
-            consumed += block.count
+        let (sources, contextBlocks) = Self.boundedContext(hits: outcome.hits)
+        guard !sources.isEmpty else {
+            return RAGRequest(sources: [], citations: [], messages: [], warning: outcome.warning)
         }
 
         let system = """
@@ -110,6 +99,42 @@ actor RAGService: RAGServing {
             messages: messages,
             warning: outcome.warning
         )
+    }
+
+    // Keep the source list identical to the passages actually transmitted.
+    nonisolated static func boundedContext(hits: [SearchHit], limit: Int = 9_000) -> ([SearchHit], [String]) {
+        var sources: [SearchHit] = []
+        var blocks: [String] = []
+        var consumed = 0
+        for hit in hits {
+            var header = "[\(sources.count + 1)] \(hit.file.name)"
+            if let page = hit.locator.page { header += " — page \(page)" }
+            if let time = hit.locator.timeStart { header += " — \(ContentLocator.timecode(time))" }
+            if let line = hit.locator.line { header += " — line \(line)" }
+            let separator = blocks.isEmpty ? 0 : 2
+            let available = limit - consumed - separator - header.count - 1
+            guard available > 0 else { break }
+            let passage: String
+            if hit.fullText.count <= available {
+                passage = hit.fullText
+            } else if sources.isEmpty {
+                passage = String(hit.fullText.prefix(available))
+            } else {
+                break
+            }
+            guard !passage.isEmpty else { continue }
+            let accepted = SearchHit(
+                id: hit.id, file: hit.file, snippet: passage, fullText: passage,
+                locator: hit.locator, semanticScore: hit.semanticScore,
+                keywordScore: hit.keywordScore, score: hit.score,
+                matchCount: hit.matchCount, isExactNameMatch: hit.isExactNameMatch
+            )
+            let block = header + "\n" + passage
+            sources.append(accepted)
+            blocks.append(block)
+            consumed += separator + block.count
+        }
+        return (sources, blocks)
     }
 
     func stream(
