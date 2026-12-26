@@ -249,6 +249,85 @@ struct StreamingInferenceTests {
         )
         #expect(answer == "Lumina")
     }
+
+    private func client(runtime: RuntimeKind, body: String) throws -> LocalInferenceClient {
+        StreamingStubURLProtocol.contentType = runtime == .ollama ? "application/x-ndjson" : "text/event-stream"
+        StreamingStubURLProtocol.body = Data(body.utf8)
+        return try LocalInferenceClient(configuration: InferenceConfiguration(
+            runtime: runtime, endpoint: "http://127.0.0.1:8080",
+            embeddingModel: "test-embed", chatModel: "test-chat"
+        ), session: session())
+    }
+
+    @Test("Clean EOF without a completion marker rejects the partial answer")
+    func prematureChatEOF() async throws {
+        for (runtime, body) in [
+            (RuntimeKind.ollama, "{\"message\":{\"content\":\"partial\"},\"done\":false}\n"),
+            (RuntimeKind.openAICompatible, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+        ] {
+            let inference = try client(runtime: runtime, body: body)
+            do {
+                _ = try await inference.completeChat(model: "test-chat", messages: [
+                    ChatPromptMessage(role: .user, content: "Synthetic")
+                ])
+                Issue.record("Premature EOF reported as success")
+            } catch InferenceError.invalidResponse {
+                // Expected.
+            }
+        }
+    }
+
+    @Test("OpenAI compatible finish_reason is a valid terminal marker")
+    func compatibleFinishReason() async throws {
+        let inference = try client(runtime: .openAICompatible, body:
+            "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\n")
+        let answer = try await inference.completeChat(model: "test-chat", messages: [])
+        #expect(answer == "complete")
+    }
+
+    @Test("A model pull requires success confirmation before Ready")
+    func modelPullCompletion() async throws {
+        let unfinished = try client(runtime: .ollama, body: "{\"status\":\"downloading\",\"completed\":1,\"total\":2}\n")
+        var events: [PullProgress] = []
+        do {
+            for try await event in unfinished.pullModel("test-chat") { events.append(event) }
+            Issue.record("Unfinished model pull reported as success")
+        } catch InferenceError.invalidResponse {
+            #expect(!events.contains { $0.phase == .complete })
+        }
+        let finished = try client(runtime: .ollama, body: "{\"status\":\"success\"}\n")
+        var final: PullProgress?
+        for try await event in finished.pullModel("test-chat") { final = event }
+        #expect(final?.phase == .complete)
+        #expect(final?.status == "Ready")
+    }
+
+    @Test("Cancelled chat collection cannot return success")
+    func cancelledChatCollection() async throws {
+        let inference = try client(runtime: .ollama, body: "{\"message\":{\"content\":\"synthetic\"},\"done\":true}\n")
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await inference.completeChat(model: "test-chat", messages: [])
+        }
+        do {
+            _ = try await task.value
+            Issue.record("Cancelled completion returned success")
+        } catch is CancellationError {
+            // Expected.
+        } catch let error as URLError where error.code == .cancelled {
+            // Foundation can cancel the underlying task first.
+        }
+    }
+
+    @Test("Download setup refuses missing installed models")
+    func modelInstallVerification() throws {
+        let installed = [LocalModel(name: "synthetic:latest", sizeBytes: 1, modifiedAt: nil,
+            family: "", parameterSize: "", isEmbedding: false)]
+        try AppModel.requireInstalled(["synthetic"], in: installed)
+        #expect(throws: InferenceError.self) {
+            try AppModel.requireInstalled(["synthetic", "missing"], in: installed)
+        }
+    }
 }
 
 // MARK: - Markdown blocks
@@ -1677,6 +1756,57 @@ struct OfficePackageTests {
         try #require(process.terminationStatus == 0)
         let sections = try OfficeTextExtractor.sections(url: archive)
         #expect(sections.map(\.text) == ["microscope works\nSecond paragraph"])
+    }
+
+    private func spreadsheetFixture(_ directory: URL, badIndex: Bool = false) throws -> URL {
+        let package = directory.appendingPathComponent("package")
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        let strings = """
+        <sst xmlns="\(ns)"><si><t>Alpha</t></si><si><r><t>Be</t></r><r><t>ta</t></r></si><si><t></t></si><si><t>Unused</t></si></sst>
+        """
+        let sheet = """
+        <worksheet xmlns="\(ns)"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>\(badIndex ? "99" : "1")</v></c>
+        <c r="B1"><v>42</v></c><c r="C1" t="inlineStr"><is><r><t>micro</t></r><r><t>scope</t></r></is></c></row>
+        <row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="s"><v>2</v></c><c r="C2" t="b"><v>1</v></c></row>
+        </sheetData></worksheet>
+        """
+        for (name, text) in ["xl/sharedStrings.xml": strings, "xl/worksheets/sheet1.xml": sheet] {
+            let file = package.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let archive = directory.appendingPathComponent("sample.xlsx")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.currentDirectoryURL = package
+        process.arguments = ["-q", "-r", archive.path, "xl"]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0)
+        return archive
+    }
+
+    @Test("Spreadsheet resolves shared and inline strings in their original row and cell")
+    func spreadsheetCells() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try spreadsheetFixture(directory)
+        let sections = try OfficeTextExtractor.sections(url: archive)
+        #expect(sections.count == 1)
+        #expect(sections.first?.page == 1)
+        #expect(sections.first?.text == "A1: Beta | B1: 42 | C1: microscope\nA2: Alpha | B2:  | C2: TRUE")
+        #expect(sections.first?.text.contains("Unused") == false)
+    }
+
+    @Test("Invalid shared string indices reject rather than fabricating numbers")
+    func invalidSpreadsheetIndex() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try spreadsheetFixture(directory, badIndex: true)
+        #expect(throws: OfficeExtractionError.self) {
+            try OfficeTextExtractor.sections(url: archive)
+        }
     }
 
     @Test("Presentation order follows relationships and ignores unreferenced slides")

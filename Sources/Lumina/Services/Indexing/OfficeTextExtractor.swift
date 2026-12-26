@@ -124,18 +124,12 @@ enum OfficeTextExtractor {
         let listing = try archive.list()
         var sections: [OfficeSection] = []
 
+        var sharedStrings: [String] = []
         if listing.contains("xl/sharedStrings.xml") {
             let data = try archive.read(entry: "xl/sharedStrings.xml")
-            let text = try XMLTextCollector.collect(
-                data: data,
-                captureElements: ["t"],
-                breakElements: ["si"]
-            )
-            let cleaned = TextChunker.normalizedWhitespace(text)
-            if !cleaned.isEmpty {
-                sections.append(OfficeSection(text: "Shared strings\n" + cleaned, page: nil))
-            }
+            sharedStrings = try SpreadsheetTextCollector.sharedStrings(data: data, limit: archive.limits.memberBytes)
         }
+        var remainingTextBytes = archive.limits.totalBytes
 
         let sheets = listing
             .filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
@@ -144,11 +138,11 @@ enum OfficeTextExtractor {
             }
         for (index, entry) in sheets.enumerated() {
             let data = try archive.read(entry: entry)
-            let text = try XMLTextCollector.collect(
-                data: data,
-                captureElements: ["t", "v"],
-                breakElements: ["c", "row"]
+            let text = try SpreadsheetTextCollector.worksheet(
+                data: data, sharedStrings: sharedStrings,
+                limit: min(archive.limits.memberBytes, remainingTextBytes)
             )
+            remainingTextBytes -= text.utf8.count
             let cleaned = TextChunker.normalizedWhitespace(text)
             if !cleaned.isEmpty {
                 sections.append(OfficeSection(text: cleaned, page: index + 1))
@@ -366,6 +360,150 @@ private final class PresentationOrder: NSObject, XMLParserDelegate {
         guard path.count >= 3, path[0] == "ppt", path[1] == "slides",
               path.last?.hasSuffix(".xml") == true else { return nil }
         return path.joined(separator: "/")
+    }
+}
+
+// Spreadsheet shared strings are indexed by position (including empty entries).
+// Resolve a reference in its original cell instead of indexing the table separately.
+private final class SpreadsheetTextCollector: NSObject, XMLParserDelegate {
+    private let tableMode: Bool
+    private let strings: [String]
+    private let limit: Int
+    private var usedBytes = 0
+    private var failure: OfficeExtractionError?
+    private var entries: [String] = []
+    private var rows: [String] = []
+    private var row: [String] = []
+    private var cellReference = ""
+    private var cellType = ""
+    private var cellText = ""
+    private var valueSeen = false
+    private var insideItem = false
+    private var insideCell = false
+    private var captureText = false
+    private var phoneticDepth = 0
+
+    private init(tableMode: Bool, strings: [String], limit: Int) {
+        self.tableMode = tableMode
+        self.strings = strings
+        self.limit = limit
+    }
+
+    static func sharedStrings(data: Data, limit: Int) throws -> [String] {
+        let reader = SpreadsheetTextCollector(tableMode: true, strings: [], limit: limit)
+        try reader.parse(data)
+        return reader.entries
+    }
+
+    static func worksheet(data: Data, sharedStrings: [String], limit: Int) throws -> String {
+        let reader = SpreadsheetTextCollector(tableMode: false, strings: sharedStrings, limit: limit)
+        try reader.parse(data)
+        return reader.rows.joined(separator: "\n")
+    }
+
+    private func parse(_ data: Data) throws {
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = self
+        let parsed = parser.parse()
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        guard parsed else { throw OfficeExtractionError.unzipFailed }
+    }
+
+    private func fail(_ error: OfficeExtractionError, parser: XMLParser) {
+        failure = error
+        parser.abortParsing()
+    }
+
+    private func reserve(_ bytes: Int, parser: XMLParser) -> Bool {
+        guard bytes <= limit - usedBytes else {
+            fail(.resourceLimit, parser: parser)
+            return false
+        }
+        usedBytes += bytes
+        return true
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes: [String: String]) {
+        if Task.isCancelled { parser.abortParsing(); return }
+        if name == "rPh" { phoneticDepth += 1 }
+        if tableMode {
+            if name == "si" {
+                insideItem = true
+                cellText = ""
+            }
+            if name == "t", insideItem, phoneticDepth == 0 { captureText = true }
+        } else {
+            if name == "row" { row = [] }
+            if name == "c" {
+                insideCell = true
+                cellType = attributes["t"] ?? "n"
+                cellReference = attributes["r"] ?? ""
+                cellText = ""
+                valueSeen = false
+            }
+            if insideCell, phoneticDepth == 0,
+               name == "v" || (name == "t" && cellType == "inlineStr") {
+                captureText = true
+                valueSeen = true
+            }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters value: String) {
+        if Task.isCancelled { parser.abortParsing(); return }
+        if captureText, phoneticDepth == 0, reserve(value.utf8.count, parser: parser) {
+            cellText += value
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String,
+                namespaceURI: String?, qualifiedName qName: String?) {
+        if name == "rPh" { phoneticDepth = max(0, phoneticDepth - 1) }
+        if name == "t" || name == "v" { captureText = false }
+        if tableMode {
+            if name == "si", insideItem {
+                // Count even empty entries to bound metadata allocation.
+                guard reserve(1, parser: parser) else { return }
+                entries.append(cellText)
+                insideItem = false
+            }
+            return
+        }
+        if name == "c", insideCell {
+            insideCell = false
+            guard valueSeen else { return }
+            let value: String
+            switch cellType {
+            case "s":
+                guard let index = Int(cellText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      strings.indices.contains(index) else {
+                    fail(.unzipFailed, parser: parser)
+                    return
+                }
+                value = strings[index]
+            case "b":
+                value = cellText == "1" ? "TRUE" : (cellText == "0" ? "FALSE" : cellText)
+            default:
+                value = cellText
+            }
+            // Check before copying/normalizing a referenced string: large strings
+            // may be reused by many cells even in a small compressed worksheet.
+            guard reserve(value.utf8.count + cellReference.utf8.count + 5, parser: parser) else { return }
+            let clean = value.replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+            let prefix = cellReference.isEmpty ? "" : cellReference + ": "
+            row.append(prefix + clean)
+        }
+        if name == "row", !row.isEmpty {
+            rows.append(row.joined(separator: " | "))
+            row.removeAll(keepingCapacity: true)
+        }
     }
 }
 

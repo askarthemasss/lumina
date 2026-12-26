@@ -92,7 +92,7 @@ Most "AI knowledge base" tools ask you to upload your work to someone else's com
 | PDF | PDFKit text; Vision OCR for scanned pages; first-page thumbnail |
 | Images | Vision OCR, image classification labels, and optional local chat-model captions |
 | DOC/DOCX/RTF/ODT | Native AppKit readers; DOCX also has an OOXML text fallback |
-| XLSX/ODS/CSV/TSV | XLSX shared strings and worksheet cells; ODS document text; CSV/TSV rows |
+| XLSX/ODS/CSV/TSV | XLSX shared strings resolved into worksheet cells (including rich and inline text); ODS document text; CSV/TSV rows |
 | PPTX/ODP | PPTX per-slide text with slide numbers; ODP document text |
 | Audio | AVFoundation metadata; optional Apple on-device Speech transcription |
 | Video | Metadata, sampled frames, frame OCR and labels; optional on-device transcription |
@@ -153,7 +153,7 @@ The packaging script assembles a minimal `.app`, compiles the generated `.icns`,
 ./scripts/test.sh
 ```
 
-The suite uses **Swift Testing**: 52 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, Ollama/OpenAI-compatible streaming parsers, redirect rejection, compatible endpoint normalization, bounded grounding context, and Office archive order, limits and cancellation. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
+The suite uses **Swift Testing**: 59 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, Ollama/OpenAI-compatible streaming parsers, redirect rejection, compatible endpoint normalization, bounded grounding context, and Office archive order, limits and cancellation, premature inference EOF, installed-model verification, and typed XLSX cell resolution. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
 
 To check the real onboarding path against Ollama on this Mac:
 
@@ -220,7 +220,7 @@ ollama pull gemma4:e2b-it-qat  # < 16 GB
 
 On 8 GB Macs, prefer the QAT build. The default `gemma4:e2b` tag can pull a larger nvfp4 variant that needs about 6.9 GiB at runtime, which may fail to load while macOS and Lumina are running. The QAT build keeps the same small-model family at roughly 4.3 GB.
 
-The embedding model is `embeddinggemma` at every tier. Lumina also has a **Use Recommended** and **Download Recommended** flow in Settings → Models, with progress and cancel support. If you already have models installed, choose them from the installed-model menu instead of downloading more.
+The embedding model is `embeddinggemma` at every tier. Lumina also has a **Use Recommended** and **Download Recommended** flow in Settings → Models, with progress and cancel support. A download is complete only after a server success marker and installed-model verification; an interrupted chat stream is flagged as incomplete instead of saved as a finished answer. If you already have models installed, choose them from the installed-model menu instead of downloading more.
 
 ### MLX or another OpenAI-compatible server
 
