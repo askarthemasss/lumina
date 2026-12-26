@@ -477,18 +477,18 @@ final class LocalInferenceClient: Sendable {
 
     // MARK: HTTP helpers
 
-    private func makeRequest(path: String, method: String = "POST", body: [String: Any]? = nil, timeout: TimeInterval = 600) throws -> URLRequest {
-        var normalizedPath = path
-        if runtime == .openAICompatible,
-           baseURL.path.hasSuffix("/v1"),
-           normalizedPath.hasPrefix("/v1/") {
-            normalizedPath = String(normalizedPath.dropFirst(3))
-        }
+    func makeRequest(path: String, method: String = "POST", body: [String: Any]? = nil, timeout: TimeInterval = 600) throws -> URLRequest {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw InferenceError.invalidEndpoint
         }
         var basePath = components.path
-        if basePath.hasSuffix("/") { basePath.removeLast() }
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        var normalizedPath = path
+        if runtime == .openAICompatible,
+           basePath.hasSuffix("/v1"),
+           normalizedPath.hasPrefix("/v1/") {
+            normalizedPath = String(normalizedPath.dropFirst(3))
+        }
         components.path = basePath + normalizedPath
         components.query = nil
         components.fragment = nil
