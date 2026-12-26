@@ -24,15 +24,18 @@ struct StoredChunk: Sendable {
 }
 
 extension IndexStore {
-    static func searchTerms(in query: String) -> [String] {
+    private static func phraseTerms(in query: String) -> [String] {
         query
             .lowercased()
             .split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
             .filter { !$0.isEmpty }
-            .reduce(into: [String]()) { terms, term in
-                if !terms.contains(term) { terms.append(term) }
-            }
+    }
+
+    static func searchTerms(in query: String) -> [String] {
+        phraseTerms(in: query).reduce(into: [String]()) { terms, term in
+            if !terms.contains(term) { terms.append(term) }
+        }
     }
 
     /// Common words make FTS return most of the library when a full question
@@ -44,7 +47,7 @@ extension IndexStore {
 
     static func ftsQuery(from query: String, exactPhrase: Bool) -> String? {
         // Exact-phrase mode keeps stop words: they are part of the phrase.
-        let terms = exactPhrase ? searchTerms(in: query) : meaningfulTerms(in: query)
+        let terms = exactPhrase ? phraseTerms(in: query) : meaningfulTerms(in: query)
         guard !terms.isEmpty else { return nil }
         if exactPhrase {
             let phrase = terms.joined(separator: " ").replacingOccurrences(of: "\"", with: "\"\"")
