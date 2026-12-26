@@ -1168,6 +1168,37 @@ struct ChatOwnershipTests {
         #expect(model.chatMessages.map(\.content) == ["Delayed", "Stopped."])
     }
 
+    @Test("A failed privacy reset still settles a cancelled chat stream")
+    func failedResetDoesNotLeaveChatBusy() async throws {
+        let service = ControlledRAGService(blocked: [])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Reset failure")
+        let started = await waitUntil { await service.isStreaming("Reset failure") }
+        try #require(started)
+        await service.yield("Partial", for: "Reset failure")
+        let partialShown = await waitUntil { model.streamingText == "Partial" }
+        try #require(partialShown)
+
+        // Force a transactional reset failure only in this disposable fixture.
+        let db = try SQLiteDatabase(url: directory.appendingPathComponent("lumina.sqlite"))
+        try db.execute("""
+            CREATE TRIGGER reject_test_reset BEFORE DELETE ON messages
+            BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END;
+            """)
+        await model.resetIndex()
+        #expect(model.errorBanner != nil)
+        #expect(!model.isStreaming)
+        #expect(!model.isLoadingConversation)
+        #expect(model.streamingText.isEmpty)
+        #expect(model.chatMessages.last?.content.contains("Stopped.") == true)
+        #expect(try db.scalarInt("SELECT COUNT(*) FROM conversations") == 1)
+    }
+
     @Test("Privacy reset drains retired and current chat writers")
     func resetDrainsChatWriters() async throws {
         let service = ControlledRAGService(blocked: ["Retired", "Current"])
