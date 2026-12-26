@@ -84,11 +84,12 @@ enum OfficeTextExtractor {
 
     private static func presentationSections(url: URL) throws -> [OfficeSection] {
         let listing = try unzipList(archive: url)
-        let slides = listing
-            .filter { $0.hasPrefix("ppt/slides/slide") && $0.hasSuffix(".xml") }
-            .sorted { lhs, rhs in
-                slideNumber(from: lhs) < slideNumber(from: rhs)
-            }
+        let presentation = try unzip(archive: url, entry: "ppt/presentation.xml")
+        let relationships = try unzip(archive: url, entry: "ppt/_rels/presentation.xml.rels")
+        let slides = try PresentationOrder.slides(presentation: presentation, relationships: relationships)
+        guard slides.allSatisfy({ path in listing.filter { $0 == path }.count == 1 }) else {
+            throw OfficeExtractionError.unzipFailed
+        }
         guard !slides.isEmpty else { throw OfficeExtractionError.emptyDocument }
 
         var sections: [OfficeSection] = []
@@ -201,12 +202,6 @@ enum OfficeTextExtractor {
         return data
     }
 
-    private static func slideNumber(from path: String) -> Int {
-        Int(path.split(separator: "/").last?
-            .replacingOccurrences(of: "slide", with: "")
-            .replacingOccurrences(of: ".xml", with: "") ?? "") ?? 0
-    }
-
     private static func sheetNumber(from path: String) -> Int {
         Int(path.split(separator: "/").last?
             .replacingOccurrences(of: "sheet", with: "")
@@ -223,6 +218,96 @@ enum OfficeTextExtractor {
             output = output.replacingOccurrences(of: entity, with: replacement)
         }
         return output
+    }
+}
+
+// Parse ordering from actual presentation relationships instead of ZIP names.
+private final class PresentationOrder: NSObject, XMLParserDelegate {
+    private var ids: [String] = []
+    private var relationships: [String: String] = [:]
+    private var inSlideList = false
+    private var invalid = false
+    private var prefixes: [String: String] = [:]
+
+    private static let relationshipNamespaces = [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships"
+    ]
+
+    static func slides(presentation: Data, relationships: Data) throws -> [String] {
+        let order = PresentationOrder()
+        for data in [presentation, relationships] {
+            let parser = XMLParser(data: data)
+            parser.shouldProcessNamespaces = true
+            parser.shouldReportNamespacePrefixes = true
+            parser.shouldResolveExternalEntities = false
+            parser.delegate = order
+            guard parser.parse(), !order.invalid else { throw OfficeExtractionError.unzipFailed }
+        }
+        return try order.ids.map { id in
+            guard let path = order.relationships[id] else { throw OfficeExtractionError.unzipFailed }
+            return path
+        }
+    }
+
+    func parser(_ parser: XMLParser, didStartMappingPrefix prefix: String, toURI namespaceURI: String) {
+        prefixes[prefix] = namespaceURI
+    }
+
+    func parser(_ parser: XMLParser, didEndMappingPrefix prefix: String) {
+        prefixes.removeValue(forKey: prefix)
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes attributeDict: [String: String]) {
+        if elementName == "sldIdLst" { inSlideList = true }
+        if elementName == "sldId", inSlideList {
+            let matches = attributeDict.filter { key, _ in
+                let parts = key.split(separator: ":")
+                return parts.count == 2 && parts[1] == "id"
+                    && Self.relationshipNamespaces.contains(prefixes[String(parts[0])] ?? "")
+            }
+            guard matches.count == 1, let id = matches.first?.value, !id.isEmpty else {
+                invalid = true
+                parser.abortParsing()
+                return
+            }
+            ids.append(id)
+        }
+        if elementName == "Relationship", let type = attributeDict["Type"],
+           Self.relationshipNamespaces.contains(where: { type == $0 + "/slide" }) {
+            guard attributeDict["TargetMode"] == nil || attributeDict["TargetMode"] == "Internal",
+                  let id = attributeDict["Id"], !id.isEmpty, relationships[id] == nil,
+                  let target = attributeDict["Target"], let path = Self.slidePath(target) else {
+                invalid = true
+                parser.abortParsing()
+                return
+            }
+            relationships[id] = path
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "sldIdLst" { inSlideList = false }
+    }
+
+    private static func slidePath(_ target: String) -> String? {
+        guard let decoded = target.removingPercentEncoding,
+              !decoded.contains(where: { $0.isNewline || "\\:*?[]#%".contains($0) }) else { return nil }
+        let components = decoded.hasPrefix("/") ? decoded.split(separator: "/") : (["ppt"] + decoded.split(separator: "/"))
+        var path: [Substring] = []
+        for component in components {
+            if component == "." { continue }
+            if component == ".." {
+                guard !path.isEmpty else { return nil }
+                path.removeLast()
+            } else { path.append(component) }
+        }
+        guard path.count >= 3, path[0] == "ppt", path[1] == "slides",
+              path.last?.hasSuffix(".xml") == true else { return nil }
+        return path.joined(separator: "/")
     }
 }
 
@@ -247,6 +332,8 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         )
         let parser = XMLParser(data: data)
         parser.delegate = collector
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
         parser.parse()
         let text = collector.pieces.joined(separator: " ")
         return text
