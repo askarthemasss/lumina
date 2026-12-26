@@ -171,6 +171,15 @@ LUMINA_RENDER_SNAPSHOTS=1 ./scripts/test.sh
 
 The fourth opt-in test (separate from the three live Ollama tests) renders the shipping views offscreen with a synthetic library. It needs no Screen Recording permission and produces `docs/screenshots/*.png` at 3200 × 2000.
 
+For CI-equivalent local Xcode verification (with Xcode and XcodeGen installed):
+
+```bash
+xcodegen generate
+xcodebuild -project Lumina.xcodeproj -scheme Lumina -destination 'platform=macOS' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO test
+```
+
+See [repository guidance](AGENTS.md) for the contribution/review checklist and [security reporting](SECURITY.md) for private vulnerability disclosures. The stable CI job is **Build and test**; it verifies both SwiftPM and Xcode without enabling the opt-in live tests or publishing a release.
+
 The wrapper exists because a Command Line Tools-only installation keeps `Testing.framework` outside SwiftPM's default framework search path. It adds that path only when it is needed.
 
 ## Model setup
