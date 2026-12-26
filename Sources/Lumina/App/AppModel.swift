@@ -122,6 +122,7 @@ final class AppModel {
     private var chatViewID = UUID()
     private var activeChatRequestID: UUID?
     private var chatTasks: [UUID: Task<Void, Never>] = [:]
+    private var chatRequestConversationIDs: [UUID: Int64] = [:]
 
     init(
         supportDirectory: URL? = nil,
@@ -805,6 +806,16 @@ final class AppModel {
             if chatViewID == viewID { isLoadingConversation = false }
         }
         do {
+            // A previously detached request may still be saving a stopped
+            // response for this same conversation. Drain only those requests
+            // before taking a new history snapshot; unrelated chats need not
+            // block navigation. A newer selection invalidates this one.
+            let retired = chatTasks.compactMap { requestID, task in
+                chatRequestConversationIDs[requestID] == conversation.id ? task : nil
+            }
+            for task in retired { task.cancel() }
+            for task in retired { await task.value }
+            guard chatViewID == viewID, !isResettingData else { return }
             let messages = try await store.messages(conversationID: conversation.id)
             guard chatViewID == viewID, !isResettingData else { return }
             chatMessages = messages
@@ -859,6 +870,7 @@ final class AppModel {
         let mode = chatMode
         let configuration = settings.inferenceConfiguration
         activeChatRequestID = requestID
+        if let existing { chatRequestConversationIDs[requestID] = existing.id }
         chatError = nil
         chatSources = []
         streamingText = ""
@@ -870,6 +882,7 @@ final class AppModel {
                 history: history, mode: mode, configuration: configuration
             )
             self.chatTasks.removeValue(forKey: requestID)
+            self.chatRequestConversationIDs.removeValue(forKey: requestID)
             if self.ownsChatRequest(requestID) {
                 self.isStreaming = false
                 self.streamingText = ""
@@ -900,6 +913,7 @@ final class AppModel {
             } else {
                 let created = try await store.createConversation(mode: mode)
                 conversation = created
+                chatRequestConversationIDs[requestID] = created.id
                 if ownsChatRequest(requestID) { activeConversation = created }
             }
             let userMessage = try await store.appendMessage(
