@@ -979,3 +979,200 @@ final class IndexStoreTests {
         ])
     }
 }
+
+// MARK: - Chat request ownership
+
+/// Intentionally suspends selected preparation calls even after cancellation,
+/// exposing late-completion races without a real model server.
+private actor ControlledRAGService: RAGServing {
+    private let blocked: Set<String>
+    private var waiting: [String: CheckedContinuation<Void, Never>] = [:]
+    private var continuations: [String: AsyncThrowingStream<String, Error>.Continuation] = [:]
+
+    init(blocked: Set<String>) { self.blocked = blocked }
+
+    func prepare(question: String, mode: ChatMode, history: [ChatMessage],
+                 configuration: InferenceConfiguration) async -> RAGRequest {
+        if blocked.contains(question) {
+            await withCheckedContinuation { continuation in
+                waiting[question] = continuation
+            }
+        }
+        let file = IndexedFile(
+            id: 1, folderID: nil, path: "/synthetic/test.txt", name: "test.txt",
+            kind: .text, fileSize: 10, modifiedAt: Date(), indexedAt: Date(),
+            pageCount: nil, duration: nil, thumbnailPath: nil, chunkCount: 1,
+            isPinned: false, hasEmbeddings: false, errorMessage: nil
+        )
+        let hit = SearchHit(
+            id: 1, file: file, snippet: "Sample", fullText: "Sample",
+            locator: ContentLocator(), semanticScore: nil, keywordScore: nil,
+            score: 1, matchCount: 1, isExactNameMatch: false
+        )
+        return RAGRequest(
+            sources: [hit], citations: [hit.citation],
+            messages: [ChatPromptMessage(role: .user, content: question)], warning: nil
+        )
+    }
+
+    func stream(_ request: RAGRequest,
+                configuration: InferenceConfiguration) async throws -> AsyncThrowingStream<String, Error> {
+        let key = request.messages.last?.content ?? ""
+        let pair = AsyncThrowingStream<String, Error>.makeStream()
+        continuations[key] = pair.continuation
+        return pair.stream
+    }
+
+    func isWaiting(_ question: String) -> Bool { waiting[question] != nil }
+    func isStreaming(_ question: String) -> Bool { continuations[question] != nil }
+    func release(_ question: String) { waiting.removeValue(forKey: question)?.resume() }
+    func yield(_ token: String, for question: String) { continuations[question]?.yield(token) }
+    func finish(_ question: String) { continuations.removeValue(forKey: question)?.finish() }
+
+    func releaseAll() {
+        for continuation in waiting.values { continuation.resume() }
+        waiting.removeAll()
+        for continuation in continuations.values { continuation.finish() }
+        continuations.removeAll()
+    }
+}
+
+@MainActor
+@Suite("Chat request ownership")
+struct ChatOwnershipTests {
+    private func waitUntil(_ predicate: @MainActor () async -> Bool) async -> Bool {
+        for _ in 0..<300 {
+            if await predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    private func makeModel(service: ControlledRAGService) throws -> (AppModel, URL, UserDefaults, String) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaChatTests-\(UUID().uuidString)", isDirectory: true)
+        let suite = "LuminaChatTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let model = try AppModel(supportDirectory: directory, defaults: defaults, ragService: service)
+        return (model, directory, defaults, suite)
+    }
+
+    @Test("New conversation isolates late cancellation from the replacement stream")
+    func newConversationIsolatesCancelledRequest() async throws {
+        let service = ControlledRAGService(blocked: ["First"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("First")
+        let firstWaiting = await waitUntil { await service.isWaiting("First") }
+        try #require(firstWaiting)
+        let first = try #require(model.activeConversation)
+
+        model.newConversation()
+        model.sendMessage("Second")
+        let secondStarted = await waitUntil { await service.isStreaming("Second") }
+        try #require(secondStarted)
+        let second = try #require(model.activeConversation)
+        await service.yield("Second partial", for: "Second")
+        let partialShown = await waitUntil { model.streamingText == "Second partial" }
+        try #require(partialShown)
+
+        await service.release("First")
+        let firstStopped = await waitUntil {
+            model.conversations.first(where: { $0.id == first.id })?.messageCount == 2
+        }
+        try #require(firstStopped)
+        #expect(model.activeConversation?.id == second.id)
+        #expect(model.isStreaming)
+        #expect(model.streamingText == "Second partial")
+        #expect(model.chatMessages.allSatisfy { $0.conversationID == second.id })
+
+        await service.yield(" answer", for: "Second")
+        await service.finish("Second")
+        let secondFinished = await waitUntil { !model.isStreaming }
+        try #require(secondFinished)
+        #expect(model.chatMessages.last?.content == "Second partial answer")
+        await model.selectConversation(first)
+        #expect(model.chatMessages.map(\.content) == ["First", "Stopped."])
+    }
+
+    @Test("Selecting another conversation isolates cancelled preparation and new sends")
+    func selectingConversationIsolatesCancelledRequest() async throws {
+        let service = ControlledRAGService(blocked: ["Delayed"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Seed")
+        let seedStarted = await waitUntil { await service.isStreaming("Seed") }
+        try #require(seedStarted)
+        await service.yield("Seed response", for: "Seed")
+        await service.finish("Seed")
+        let seedFinished = await waitUntil { !model.isStreaming }
+        try #require(seedFinished)
+        let seed = try #require(model.activeConversation)
+
+        model.newConversation()
+        model.sendMessage("Delayed")
+        let delayedWaiting = await waitUntil { await service.isWaiting("Delayed") }
+        try #require(delayedWaiting)
+        let delayed = try #require(model.activeConversation)
+        await model.selectConversation(seed)
+        model.sendMessage("Continuation")
+        let continuationStarted = await waitUntil { await service.isStreaming("Continuation") }
+        try #require(continuationStarted)
+        await service.yield("New response", for: "Continuation")
+        let newResponseShown = await waitUntil { model.streamingText == "New response" }
+        try #require(newResponseShown)
+
+        await service.release("Delayed")
+        let delayedStopped = await waitUntil {
+            model.conversations.first(where: { $0.id == delayed.id })?.messageCount == 2
+        }
+        try #require(delayedStopped)
+        #expect(model.isStreaming)
+        #expect(model.streamingText == "New response")
+        #expect(model.chatMessages.allSatisfy { $0.conversationID == seed.id })
+        await service.finish("Continuation")
+        let continuationFinished = await waitUntil { !model.isStreaming }
+        try #require(continuationFinished)
+        #expect(model.chatMessages.last?.content == "New response")
+        await model.selectConversation(delayed)
+        #expect(model.chatMessages.map(\.content) == ["Delayed", "Stopped."])
+    }
+
+    @Test("Privacy reset drains retired and current chat writers")
+    func resetDrainsChatWriters() async throws {
+        let service = ControlledRAGService(blocked: ["Retired", "Current"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Retired")
+        let retiredWaiting = await waitUntil { await service.isWaiting("Retired") }
+        try #require(retiredWaiting)
+        model.newConversation()
+        model.sendMessage("Current")
+        let currentWaiting = await waitUntil { await service.isWaiting("Current") }
+        try #require(currentWaiting)
+        let reset = Task { @MainActor in await model.resetIndex() }
+        await Task.yield()
+        await service.release("Retired")
+        await service.release("Current")
+        await reset.value
+        #expect(model.conversations.isEmpty)
+        #expect(model.chatMessages.isEmpty)
+        #expect(model.chatSources.isEmpty)
+        #expect(model.activeConversation == nil)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("lumina.sqlite"))
+        let conversations = try await store.conversations()
+        #expect(conversations.isEmpty)
+    }
+}
