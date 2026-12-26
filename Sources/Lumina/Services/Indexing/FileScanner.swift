@@ -74,6 +74,7 @@ struct FileCandidate: Sendable, Identifiable {
 
 struct FileScanReport: Sendable {
     var candidates: [FileCandidate] = []
+    // Paths that satisfy the current file rules, not merely encountered files.
     var seenPaths: Set<String> = []
     var skipped: Int = 0
     var unsupported: Int = 0
@@ -182,6 +183,9 @@ enum FileScanner {
     ) throws -> FileScanReport {
         let fileManager = FileManager.default
         let root = URL(fileURLWithPath: folder.path, isDirectory: true)
+        let rawPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
         var report = FileScanReport()
         var enumerationErrors = 0
 
@@ -217,11 +221,16 @@ enum FileScanner {
             }
 
             let relativePath: String
-            if url.path.hasPrefix(root.path) {
-                relativePath = String(url.path.dropFirst(root.path.count))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            // Foundation may expose the enumerated path through a canonical
+            // directory alias (/private/var vs /var). Match relative patterns
+            // consistently without changing the persisted candidate URL.
+            if url.path.hasPrefix(rawPrefix) {
+                relativePath = String(url.path.dropFirst(rawPrefix.count))
             } else {
-                relativePath = url.lastPathComponent
+                let canonicalPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                relativePath = canonicalPath.hasPrefix(canonicalPrefix)
+                    ? String(canonicalPath.dropFirst(canonicalPrefix.count))
+                    : url.lastPathComponent
             }
 
             if values.isDirectory == true {
@@ -235,8 +244,6 @@ enum FileScanner {
             guard values.isRegularFile == true else { continue }
             let ext = url.pathExtension
             let name = url.lastPathComponent
-            report.seenPaths.insert(url.path)
-
             if rules.shouldSkip(fileName: name, fileExtension: ext, relativePath: relativePath) {
                 report.skipped += 1
                 continue
@@ -251,6 +258,7 @@ enum FileScanner {
                 continue
             }
             let modifiedAt = values.contentModificationDate ?? .distantPast
+            report.seenPaths.insert(url.path)
             report.candidates.append(FileCandidate(
                 url: url,
                 name: name,
