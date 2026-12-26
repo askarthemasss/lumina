@@ -12,9 +12,18 @@ struct RAGRequest: Sendable {
     }
 }
 
+/// Chat preparation/streaming boundary. Tests can substitute a controlled
+/// local stream without a model server or any real library contents.
+protocol RAGServing: Sendable {
+    func prepare(question: String, mode: ChatMode, history: [ChatMessage],
+                 configuration: InferenceConfiguration) async -> RAGRequest
+    func stream(_ request: RAGRequest,
+                configuration: InferenceConfiguration) async throws -> AsyncThrowingStream<String, Error>
+}
+
 /// Builds a grounded prompt from retrieved passages. The model never receives
 /// the whole library, only the small set of passages needed for this question.
-actor RAGService {
+actor RAGService: RAGServing {
     private let searchService: SearchService
     private let store: IndexStore
 
