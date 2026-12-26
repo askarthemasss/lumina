@@ -40,7 +40,7 @@ These images are rendered offscreen from the shipping SwiftUI views against a sy
 
 Most "AI knowledge base" tools ask you to upload your work to someone else's computer. Lumina starts from a different premise:
 
-- **Local by default, not by toggle.** The inference client rejects any endpoint that is not `localhost`, a `*.localhost` subdomain, `127.0.0.1`, or `::1`. Remote model servers cannot be configured by accident.
+- **Local by default, not by toggle.** The inference client rejects any endpoint that is not `localhost`, a `*.localhost` subdomain, `127.0.0.1`, or `::1`. Only HTTP(S) is accepted, with no embedded credentials; HTTP redirects are refused, including same-host redirects.
 - **Your files stay where they are.** Lumina reads the folders you add. It never moves, renames, or edits the originals.
 - **Useful before the models arrive.** Keyword indexing, browsing, previews, pins, and notes work without downloading a chat or embedding model. Semantic search and answers switch on when the local models are ready.
 - **One honest database.** Passages, vectors, notes, conversations, and file metadata live in one SQLite file you can inspect, back up, or delete.
@@ -62,7 +62,7 @@ Most "AI knowledge base" tools ask you to upload your work to someone else's com
 ### Grounded answers with citations
 
 - Ask Lumina retrieves a small set of passages and sends only those passages to the local chat model.
-- Every answer is prompted to cite its sources as `[1]`, `[2]`, and so on; citations are stored with the message and remain inspectable later.
+- Every answer is prompted to cite its sources as `[1]`, `[2]`, and so on; citations are stored with the message and remain inspectable later. The source cards and citation quotes correspond to passages actually included in the 9,000-character context budget.
 - Streaming responses with Stop, retry-safe persistence, and a clear "I couldn't find this in your index" path.
 - Modes for **Answer**, **Summarize**, **Extract** (Markdown tables/JSON), and **Compare**.
 - Six recent messages of conversation are included for follow-up questions; old answers are never used as sources.
@@ -153,7 +153,7 @@ The packaging script assembles a minimal `.app`, compiles the generated `.icns`,
 ./scripts/test.sh
 ```
 
-The suite uses **Swift Testing**: 43 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, and Ollama/OpenAI-compatible streaming parsers. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
+The suite uses **Swift Testing**: 51 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, Ollama/OpenAI-compatible streaming parsers, redirect rejection, compatible endpoint normalization, bounded grounding context, and Office archive order, limits and cancellation. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
 
 To check the real onboarding path against Ollama on this Mac:
 
@@ -213,7 +213,7 @@ The embedding model is `embeddinggemma` at every tier. Lumina also has a **Use R
 
 ### MLX or another OpenAI-compatible server
 
-Set **Settings → Models → Runtime** to *MLX / OpenAI-compatible* and point the endpoint at your loopback server, for example `http://127.0.0.1:8080`. The server must expose:
+Set **Settings → Models → Runtime** to *MLX / OpenAI-compatible* and point the endpoint at your loopback server, for example `http://127.0.0.1:8080`. An endpoint ending in `/v1` or `/v1/` is also accepted. The server must expose:
 
 - `GET /v1/models`
 - `POST /v1/chat/completions` (streaming)
@@ -253,7 +253,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full component and sc
 
 Lumina was built so that the privacy claim is a property of the code, not a promise in a settings screen.
 
-- **Loopback only.** `LocalInferenceClient` validates the host before creating a request. `localhost`, `*.localhost` subdomains, `127.0.0.1`, and `::1` are accepted; everything else throws `InferenceError.remoteEndpoint`.
+- **Loopback only.** `LocalInferenceClient` validates HTTP(S) scheme, host and absence of userinfo before creating a request, and refuses HTTP redirects. `localhost`, `*.localhost` subdomains, `127.0.0.1`, and `::1` are accepted; everything else throws `InferenceError.remoteEndpoint`.
 - **No telemetry or accounts.** There is no analytics SDK, crash uploader, sign-in, sync, or remote logging.
 - **Only chosen folders.** The scanner starts from folders you explicitly add, skips hidden files and package internals, and can skip credentials, keys, certificates, password stores, and databases.
 - **On-device media processing.** Vision OCR/classification and Speech transcription use Apple frameworks. Transcription is optional and disabled by default.
@@ -325,6 +325,8 @@ Final Cut Libraries
 ```
 
 Indexing skips `.git`, `node_modules`, build output, package internals, virtual environments, caches, Photos libraries, and Final Cut bundles by default.
+
+ZIP-based Office extraction (DOCX, PPTX, XLSX, ODT, ODS, ODP) reads selected XML members rather than expanding the archive to disk. It limits total entries to 2,000, each streamed member/listing to 32 MiB, cumulative subprocess output to 128 MiB, and archive subprocess processing to 60 seconds; cancellation terminates the child reader. These bounds are separate from the compressed source-file size limit. Legacy DOC and RTF use the system text reader. PPTX citations follow the presentation's slide relationship order, not filenames.
 
 After changing exclusion, file-size, or file-type rules, run **Index now** (or let automatic indexing run). A complete scan retires previously indexed files that no longer qualify in any scanned selected folder, including their passages, vectors, file-linked notes and pins; original files remain untouched. An incomplete or unavailable folder scan preserves its existing index. Standalone notes and already saved conversations/citations are historical records; use **Settings → Privacy → Reset Index** to remove those derived records too.
 
