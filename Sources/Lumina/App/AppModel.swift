@@ -65,7 +65,7 @@ final class AppModel {
     let settings: AppSettings
     private let store: IndexStore
     private let searchService: SearchService
-    private let ragService: RAGService
+    private let ragService: any RAGServing
     private let indexer: IndexingEngine
     let dataDirectory: URL
     let thumbnailsDirectory: URL
@@ -118,11 +118,15 @@ final class AppModel {
     var isStreaming = false
     var streamingText = ""
     var chatError: String?
-    private var chatTask: Task<Void, Never>?
+    var isLoadingConversation = false
+    private var chatViewID = UUID()
+    private var activeChatRequestID: UUID?
+    private var chatTasks: [UUID: Task<Void, Never>] = [:]
 
     init(
         supportDirectory: URL? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        ragService: (any RAGServing)? = nil
     ) throws {
         let fileManager = FileManager.default
         let support = supportDirectory ?? fileManager.urls(
@@ -140,7 +144,7 @@ final class AppModel {
         let store = try IndexStore(databaseURL: databaseURL)
         self.store = store
         self.searchService = SearchService(store: store)
-        self.ragService = RAGService(store: store)
+        self.ragService = ragService ?? RAGService(store: store)
         self.indexer = IndexingEngine(store: store, thumbnailsDirectory: thumbs)
     }
 
@@ -647,6 +651,9 @@ final class AppModel {
         route = .home
         pendingSearchQuery = nil
         pendingLibraryFileID = nil
+        activeChatRequestID = nil
+        chatViewID = UUID()
+        isLoadingConversation = false
         activeConversation = nil
         chatMessages = []
         chatSources = []
@@ -663,9 +670,11 @@ final class AppModel {
     }
 
     private func stopAllChatWork() async {
-        guard let task = chatTask else { return }
-        task.cancel()
-        await task.value
+        // Keep retired requests tracked until they finish. Reset must drain
+        // every possible writer, not just the currently visible chat.
+        let tasks = Array(chatTasks.values)
+        for task in tasks { task.cancel() }
+        for task in tasks { await task.value }
     }
 
     func openDataFolder() {
@@ -744,37 +753,62 @@ final class AppModel {
         conversations = (try? await store.conversations(limit: 60)) ?? []
     }
 
+    private func detachChatView() {
+        if let requestID = activeChatRequestID {
+            chatTasks[requestID]?.cancel()
+        }
+        activeChatRequestID = nil
+        chatViewID = UUID()
+        isLoadingConversation = false
+        streamingText = ""
+        isStreaming = false
+    }
+
+    private func ownsChatRequest(_ requestID: UUID) -> Bool {
+        !isResettingData && activeChatRequestID == requestID
+    }
+
     func newConversation(mode: ChatMode? = nil) {
+        guard !isResettingData else { return }
+        detachChatView()
         if let mode { chatMode = mode }
         activeConversation = nil
         chatMessages = []
         chatSources = []
         chatError = nil
-        streamingText = ""
-        isStreaming = false
     }
 
     func selectConversation(_ conversation: Conversation) async {
-        chatTask?.cancel()
+        guard !isResettingData, activeConversation?.id != conversation.id else { return }
+        detachChatView()
+        let viewID = chatViewID
         activeConversation = conversation
         chatMode = conversation.mode
         chatError = nil
-        streamingText = ""
-        isStreaming = false
+        chatMessages = []
+        chatSources = []
+        isLoadingConversation = true
+        defer {
+            if chatViewID == viewID { isLoadingConversation = false }
+        }
         do {
-            chatMessages = try await store.messages(conversationID: conversation.id)
-            chatSources = chatMessages.last(where: { $0.role == .assistant })?.citations ?? []
+            let messages = try await store.messages(conversationID: conversation.id)
+            guard chatViewID == viewID, !isResettingData else { return }
+            chatMessages = messages
+            chatSources = messages.last(where: { $0.role == .assistant })?.citations ?? []
         } catch {
+            guard chatViewID == viewID, !isResettingData else { return }
             present(error, title: "Couldn't load conversation")
         }
     }
 
     func deleteConversation(_ conversation: Conversation) async {
+        guard !isResettingData else { return }
+        if activeConversation?.id == conversation.id {
+            newConversation()
+        }
         do {
             try await store.deleteConversation(id: conversation.id)
-            if activeConversation?.id == conversation.id {
-                newConversation()
-            }
             await refreshConversations()
             await refreshTimeline()
         } catch {
@@ -783,6 +817,7 @@ final class AppModel {
     }
 
     func setChatMode(_ mode: ChatMode) {
+        guard !isResettingData else { return }
         chatMode = mode
         guard var conversation = activeConversation, conversation.mode != mode else { return }
         conversation = Conversation(
@@ -802,82 +837,104 @@ final class AppModel {
 
     func sendMessage(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !isResettingData, !trimmed.isEmpty, !isStreaming else { return }
+        guard !isResettingData, !trimmed.isEmpty, !isStreaming, !isLoadingConversation else { return }
+        let requestID = UUID()
+        // Snapshot the conversation, context and settings before another view
+        // or request can change them. Only this request owns its token buffer.
+        let history = chatMessages
+        let existing = activeConversation
+        let mode = chatMode
+        let configuration = settings.inferenceConfiguration
+        activeChatRequestID = requestID
         chatError = nil
         chatSources = []
         streamingText = ""
         isStreaming = true
-        chatTask = Task { @MainActor [weak self] in
+        chatTasks[requestID] = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performSend(trimmed)
-            self.isStreaming = false
-            self.streamingText = ""
-            self.chatTask = nil
+            await self.performSend(
+                trimmed, requestID: requestID, existing: existing,
+                history: history, mode: mode, configuration: configuration
+            )
+            self.chatTasks.removeValue(forKey: requestID)
+            if self.ownsChatRequest(requestID) {
+                self.isStreaming = false
+                self.streamingText = ""
+                self.activeChatRequestID = nil
+            }
         }
     }
 
     func cancelChat() {
-        chatTask?.cancel()
+        if let requestID = activeChatRequestID {
+            chatTasks[requestID]?.cancel()
+        }
     }
 
-    private func performSend(_ text: String) async {
-        let history = chatMessages
-
+    private func performSend(
+        _ text: String,
+        requestID: UUID,
+        existing: Conversation?,
+        history: [ChatMessage],
+        mode: ChatMode,
+        configuration: InferenceConfiguration
+    ) async {
+        guard !Task.isCancelled else { return }
         let conversation: Conversation
         do {
-            if let activeConversation {
-                conversation = activeConversation
+            if let existing {
+                conversation = existing
             } else {
-                let created = try await store.createConversation(mode: chatMode)
+                let created = try await store.createConversation(mode: mode)
                 conversation = created
-                activeConversation = created
+                if ownsChatRequest(requestID) { activeConversation = created }
             }
             let userMessage = try await store.appendMessage(
                 conversationID: conversation.id,
                 role: .user,
                 content: text
             )
-            chatMessages.append(userMessage)
+            if ownsChatRequest(requestID) { chatMessages.append(userMessage) }
             if history.isEmpty || conversation.title == "New conversation" {
                 let title = String(text.prefix(54))
                 try? await store.updateConversationTitle(id: conversation.id, title: title)
-                activeConversation = Conversation(
-                    id: conversation.id,
-                    title: title,
-                    mode: chatMode,
-                    createdAt: conversation.createdAt,
-                    updatedAt: Date(),
-                    messageCount: conversation.messageCount + 1
-                )
+                if ownsChatRequest(requestID) {
+                    activeConversation = Conversation(
+                        id: conversation.id,
+                        title: title,
+                        mode: activeConversation?.mode ?? mode,
+                        createdAt: conversation.createdAt,
+                        updatedAt: Date(),
+                        messageCount: conversation.messageCount + 1
+                    )
+                }
             }
             await refreshConversations()
         } catch {
-            present(error, title: "Couldn't save your message")
+            if ownsChatRequest(requestID) { present(error, title: "Couldn't save your message") }
             return
         }
 
         if Task.isCancelled {
-            await saveStoppedResponse(conversation: conversation, citations: [], partial: "")
+            await saveStoppedResponse(requestID: requestID, conversation: conversation, citations: [], partial: "")
             return
         }
 
         let request = await ragService.prepare(
-            question: text,
-            mode: chatMode,
-            history: history,
-            configuration: settings.inferenceConfiguration
+            question: text, mode: mode, history: history, configuration: configuration
         )
-        chatSources = request.citations
+        if ownsChatRequest(requestID) { chatSources = request.citations }
 
         if Task.isCancelled {
-            await finishCancelledStream(request: request, conversation: conversation)
+            await saveStoppedResponse(requestID: requestID, conversation: conversation,
+                                      citations: request.citations, partial: "")
             return
         }
 
         if !request.hasSources {
             let content = request.noSourcesMessage
             do {
-                if let errorWarning = request.warning {
+                if ownsChatRequest(requestID), let errorWarning = request.warning {
                     chatError = errorWarning
                 }
                 let message = try await store.appendMessage(
@@ -886,51 +943,49 @@ final class AppModel {
                     content: content,
                     citations: []
                 )
-                chatMessages.append(message)
+                if ownsChatRequest(requestID) { chatMessages.append(message) }
                 await refreshConversations()
                 await refreshTimeline()
             } catch {
-                present(error, title: "Couldn't save the response")
+                if ownsChatRequest(requestID) { present(error, title: "Couldn't save the response") }
             }
             return
         }
 
+        var partial = ""
         do {
-            let stream = try await ragService.stream(
-                request,
-                configuration: settings.inferenceConfiguration
-            )
+            let stream = try await ragService.stream(request, configuration: configuration)
             for try await token in stream {
                 if Task.isCancelled { break }
-                streamingText += token
+                partial += token
+                if ownsChatRequest(requestID) { streamingText = partial }
             }
 
             if Task.isCancelled {
-                await finishCancelledStream(request: request, conversation: conversation)
+                await saveStoppedResponse(requestID: requestID, conversation: conversation,
+                                          citations: request.citations, partial: partial)
                 return
             }
 
-            let finalText = streamingText
-            guard !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw InferenceError.invalidResponse("The model returned an empty answer.")
             }
             let saved = try await store.appendMessage(
                 conversationID: conversation.id,
                 role: .assistant,
-                content: finalText,
+                content: partial,
                 citations: request.citations
             )
-            chatMessages.append(saved)
+            if ownsChatRequest(requestID) { chatMessages.append(saved) }
             await refreshConversations()
             await refreshTimeline()
-        } catch is CancellationError {
-            await finishCancelledStream(request: request, conversation: conversation)
         } catch {
             if Task.isCancelled || Self.isCancellation(error) {
-                await finishCancelledStream(request: request, conversation: conversation)
+                await saveStoppedResponse(requestID: requestID, conversation: conversation,
+                                          citations: request.citations, partial: partial)
                 return
             }
-            chatError = error.localizedDescription
+            if ownsChatRequest(requestID) { chatError = error.localizedDescription }
             if let message = try? await store.appendMessage(
                 conversationID: conversation.id,
                 role: .assistant,
@@ -938,7 +993,7 @@ final class AppModel {
                 citations: request.citations,
                 isError: true
             ) {
-                chatMessages.append(message)
+                if ownsChatRequest(requestID) { chatMessages.append(message) }
                 await refreshConversations()
             }
         }
@@ -950,21 +1005,13 @@ final class AppModel {
         return false
     }
 
-    private func finishCancelledStream(request: RAGRequest, conversation: Conversation) async {
-        let partial = streamingText
-        streamingText = ""
-        await saveStoppedResponse(
-            conversation: conversation,
-            citations: request.citations,
-            partial: partial
-        )
-    }
-
     private func saveStoppedResponse(
+        requestID: UUID,
         conversation: Conversation,
         citations: [Citation],
         partial: String
     ) async {
+        if ownsChatRequest(requestID) { streamingText = "" }
         let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         let content = trimmed.isEmpty ? "Stopped." : trimmed + "\n\n_(Stopped.)_"
         if let message = try? await store.appendMessage(
@@ -973,7 +1020,7 @@ final class AppModel {
             content: content,
             citations: citations
         ) {
-            chatMessages.append(message)
+            if ownsChatRequest(requestID) { chatMessages.append(message) }
             await refreshConversations()
             await refreshTimeline()
         }
