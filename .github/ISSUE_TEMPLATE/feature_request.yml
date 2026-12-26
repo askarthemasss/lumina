@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose an improvement to the local workspace.
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Problem or goal
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy, compatibility, or local inference considerations
+    validations:
+      required: false
