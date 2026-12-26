@@ -377,20 +377,26 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
     private var depth = 0
     private var captureDepth: Int?
     private var pieces: [String] = []
+    private var emittedBytes = 0
+    private var exceededLimit = false
+    private let maximumBytes: Int
 
-    private init(captureElements: Set<String>, breakElements: Set<String>) {
+    private init(captureElements: Set<String>, breakElements: Set<String>, maximumBytes: Int) {
         self.captureElements = captureElements
         self.breakElements = breakElements
+        self.maximumBytes = maximumBytes
     }
 
     static func collect(data: Data, captureElements: Set<String>, breakElements: Set<String>) throws -> String {
-        let collector = XMLTextCollector(captureElements: captureElements, breakElements: breakElements)
+        let collector = XMLTextCollector(captureElements: captureElements, breakElements: breakElements,
+            maximumBytes: min(32 * 1024 * 1024, data.count * 2))
         let parser = XMLParser(data: data)
         parser.delegate = collector
         parser.shouldProcessNamespaces = true
         parser.shouldResolveExternalEntities = false
         let parsed = parser.parse()
         try Task.checkCancellation()
+        guard !collector.exceededLimit else { throw OfficeExtractionError.resourceLimit }
         guard parsed else { throw OfficeExtractionError.unzipFailed }
         return collector.pieces.joined()
     }
@@ -410,15 +416,14 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         // OpenDocument stores repeated spaces as explicit text:s elements.
         if captureDepth != nil, elementName == "s",
            namespaceURI == "urn:oasis:names:tc:opendocument:xmlns:text:1.0" {
-            let count = attributeDict.first(where: { $0.key == "c" || $0.key.hasSuffix(":c") })?.value
-                .flatMap(Int.init) ?? 1
-            pieces.append(String(repeating: " ", count: min(max(count, 1), 10_000)))
+            // Whitespace is normalized by the caller; one space suffices.
+            append(" ", parser: parser)
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if Task.isCancelled { parser.abortParsing(); return }
-        if captureDepth != nil { pieces.append(string) }
+        if captureDepth != nil { append(string, parser: parser) }
     }
 
     func parser(
@@ -429,8 +434,19 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
     ) {
         if captureDepth == depth { captureDepth = nil }
         if breakElements.contains(elementName) {
-            pieces.append(elementName == "tab" ? "\t" : "\n")
+            append(elementName == "tab" ? "\t" : "\n", parser: parser)
         }
         depth -= 1
     }
+
+    private func append(_ text: String, parser: XMLParser) {
+        guard text.utf8.count <= maximumBytes - emittedBytes else {
+            exceededLimit = true
+            parser.abortParsing()
+            return
+        }
+        pieces.append(text)
+        emittedBytes += text.utf8.count
+    }
+
 }
