@@ -610,8 +610,13 @@ actor IndexStore {
         return paths
     }
 
+    /// Clears derived local content, including conversations and their
+    /// saved citations, while preserving folder selections and preferences.
     func resetIndex() throws {
         try db.transaction {
+            try db.execute("DELETE FROM messages;")
+            try db.execute("DELETE FROM conversations;")
+            try db.execute("DELETE FROM notes;")
             try db.execute("DELETE FROM chunks;")
             try db.execute("DELETE FROM files;")
         }
