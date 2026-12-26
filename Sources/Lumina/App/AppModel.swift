@@ -317,20 +317,15 @@ final class AppModel {
                 self.pullTask = nil
             }
             do {
-                await self.refreshSetup()
-                guard self.setup.isReachable else {
-                    throw InferenceError.invalidResponse(
-                        self.setup.error ?? "Ollama isn't running. Open Ollama and try again."
-                    )
-                }
-                guard let client = try? LocalInferenceClient(configuration: self.settings.inferenceConfiguration) else {
-                    throw InferenceError.invalidEndpoint
-                }
+                let configuration = self.settings.inferenceConfiguration
+                let client = try LocalInferenceClient(configuration: configuration)
+                var installed = try await client.listModels()
+                try Task.checkCancellation()
 
                 let models = [recommendation.embeddingModel, recommendation.chatModel]
                 for model in models {
-                    let alreadyInstalled = RuntimeDiscovery.isConfiguredModel(model, in: self.setup.models)
-                    if alreadyInstalled {
+                    try Task.checkCancellation()
+                    if RuntimeDiscovery.isConfiguredModel(model, in: installed) {
                         self.pullProgress = PullProgress(
                             model: model,
                             status: "Already installed",
@@ -340,17 +335,31 @@ final class AppModel {
                         )
                         continue
                     }
-                    try Task.checkCancellation()
                     for try await event in client.pullModel(model) {
+                        try Task.checkCancellation()
                         self.pullProgress = event
                     }
-                    let refreshed = await RuntimeDiscovery.snapshot(configuration: self.settings.inferenceConfiguration)
-                    self.setup = refreshed
+                    try Task.checkCancellation()
+                    installed = try await client.listModels()
+                    try Task.checkCancellation()
+                    try Self.requireInstalled([model], in: installed)
                 }
 
+                var selected = configuration
+                selected.embeddingModel = recommendation.embeddingModel
+                selected.chatModel = recommendation.chatModel
+                let refreshed = await RuntimeDiscovery.snapshot(configuration: selected)
+                try Task.checkCancellation()
+                guard self.settings.inferenceConfiguration == configuration else {
+                    throw InferenceError.invalidResponse("Model settings changed during download. Refresh the setup and try again.")
+                }
+                guard refreshed.isReachable else {
+                    throw InferenceError.invalidResponse(refreshed.error ?? "The local model server is unavailable.")
+                }
+                try Self.requireInstalled(models, in: refreshed.models)
+                self.setup = refreshed
                 self.settings.embeddingModel = recommendation.embeddingModel
                 self.settings.chatModel = recommendation.chatModel
-                await self.refreshSetup()
                 self.verificationState = .idle
                 self.infoMessage = "Models are installed. You can verify them in the setup guide."
                 if !self.folders.isEmpty, self.settings.autoIndexEnabled {
@@ -359,8 +368,18 @@ final class AppModel {
             } catch is CancellationError {
                 self.infoMessage = "Model download stopped."
             } catch {
-                self.setupError = error.localizedDescription
+                if Task.isCancelled || Self.isCancellation(error) {
+                    self.infoMessage = "Model download stopped."
+                } else {
+                    self.setupError = error.localizedDescription
+                }
             }
+        }
+    }
+
+    nonisolated static func requireInstalled(_ models: [String], in installed: [LocalModel]) throws {
+        for model in models where !RuntimeDiscovery.isConfiguredModel(model, in: installed) {
+            throw InferenceError.modelMissing(model)
         }
     }
 
