@@ -1492,12 +1492,22 @@ struct ExclusionReconciliationTests {
                                           atomically: true, encoding: .utf8)
         let parent = try await store.addFolder(path: docs.path, bookmark: nil)
         let child = try await store.addFolder(path: nested.path, bookmark: nil)
-        let first = await engine.run(folders: [parent, child], options: .default,
-                                     configuration: configuration, force: true)
+        // Seed existing semantic data through a successful synthetic service,
+        // then use the fixture's no-model engine for the ownership transfer.
+        let seedEngine = IndexingEngine(
+            store: store, thumbnailsDirectory: root.appendingPathComponent("Thumbnails", isDirectory: true),
+            embeddingService: SuccessfulEmbeddingService()
+        )
+        let first = await seedEngine.run(folders: [parent, child], options: .default,
+                                         configuration: configuration, force: true)
         #expect(first.processed == 1)
         let earlier = try await store.libraryFiles()
         let file = try #require(earlier.first)
         #expect(file.folderID == parent.id)
+        #expect(file.hasEmbeddings)
+        let originalChunks = try await store.chunks(forFileID: file.id)
+        let originalStats = try await store.stats()
+        #expect(originalStats.embeddedChunkCount == 1)
         _ = try await store.addNote(fileID: file.id, text: "Synthetic note")
         _ = try await store.togglePin(fileID: file.id)
         var options = IndexingOptions.default
@@ -1505,12 +1515,25 @@ struct ExclusionReconciliationTests {
         let next = await engine.run(folders: [parent, child], options: options,
                                     configuration: configuration, force: false)
         #expect(next.removed == 0)
+        #expect(next.skipped == 1)
+        #expect(next.processed == 0)
         let later = try await store.libraryFiles()
         #expect(later.count == 1)
         #expect(later.first?.id == file.id)
         #expect(later.first?.folderID == child.id)
         #expect(later.first?.isPinned == true)
+        #expect(later.first?.hasEmbeddings == true)
         let notes = try await store.notes(forFileID: file.id)
         #expect(notes.count == 1)
+        let transferredChunks = try await store.chunks(forFileID: file.id)
+        #expect(transferredChunks.map(\.chunkID) == originalChunks.map(\.chunkID))
+        #expect(transferredChunks.map(\.text) == originalChunks.map(\.text))
+        let transferredStats = try await store.stats()
+        #expect(transferredStats.embeddedChunkCount == originalStats.embeddedChunkCount)
+        let semantic = try await store.semanticSearch(
+            queryVector: [1, 0], model: "embeddinggemma", filters: SearchFilters()
+        )
+        #expect(semantic.count == 1)
+        #expect(semantic.first?.file.folderID == child.id)
     }
 }
