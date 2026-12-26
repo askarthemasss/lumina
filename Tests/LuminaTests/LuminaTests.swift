@@ -1393,3 +1393,124 @@ struct IndexingCancellationTests {
         #expect(stats.embeddedChunkCount == 0)
     }
 }
+
+// MARK: - Exclusion reconciliation
+
+private struct NoEmbeddingService: IndexingEmbeddingServing {
+    func hasModel(_ name: String) async throws -> Bool { false }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        throw InferenceError.modelMissing(model)
+    }
+}
+
+@Suite("Exclusion reconciliation")
+struct ExclusionReconciliationTests {
+    private let configuration = InferenceConfiguration(
+        runtime: .ollama, endpoint: "invalid-test-endpoint",
+        embeddingModel: "embeddinggemma", chatModel: "unused"
+    )
+
+    private func fixture() throws -> (URL, URL, IndexStore, IndexingEngine) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaExclusionTests-\(UUID().uuidString)", isDirectory: true)
+        let docs = root.appendingPathComponent("Documents", isDirectory: true)
+        let thumbnails = root.appendingPathComponent("Thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
+        let store = try IndexStore(databaseURL: root.appendingPathComponent("index.sqlite"))
+        let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails,
+                                    embeddingService: NoEmbeddingService())
+        return (root, docs, store, engine)
+    }
+
+    @Test("New name and size exclusions remove old searchable rows without deleting originals")
+    func exclusionsRemoveIndexedContent() async throws {
+        let (root, docs, store, engine) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sample = docs.appendingPathComponent("sample.txt")
+        let small = docs.appendingPathComponent("keep.txt")
+        try "Previously searchable sample content.".write(to: sample, atomically: true, encoding: .utf8)
+        try "Keep".write(to: small, atomically: true, encoding: .utf8)
+        let folder = try await store.addFolder(path: docs.path, bookmark: nil)
+        let first = await engine.run(folders: [folder], options: .default,
+                                     configuration: configuration, force: true)
+        #expect(first.processed == 2)
+        var options = IndexingOptions.default
+        options.excludedPatterns = ["sample.txt"]
+        let excluded = await engine.run(folders: [folder], options: options,
+                                        configuration: configuration, force: false)
+        #expect(excluded.removed == 1)
+        let excludedHits = try await store.keywordSearch(query: "sample", filters: SearchFilters())
+        #expect(excludedHits.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: sample.path))
+        let remaining = try await store.libraryFiles()
+        #expect(remaining.map(\.name) == ["keep.txt"])
+
+        // Removing an exclusion restores eligibility; then a smaller maximum
+        // file size should retire that same material again.
+        _ = await engine.run(folders: [folder], options: .default,
+                             configuration: configuration, force: false)
+        options = .default
+        options.maxFileSizeBytes = 8
+        let oversized = await engine.run(folders: [folder], options: options,
+                                         configuration: configuration, force: false)
+        #expect(oversized.removed == 1)
+        let final = try await store.libraryFiles()
+        #expect(final.map(\.name) == ["keep.txt"])
+        #expect(FileManager.default.fileExists(atPath: sample.path))
+    }
+
+    @Test("An unavailable source folder retains its previously indexed material")
+    func unavailableFolderRetainsIndex() async throws {
+        let (root, docs, store, engine) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "Retain this synthetic text.".write(to: docs.appendingPathComponent("sample.txt"),
+                                                 atomically: true, encoding: .utf8)
+        let folder = try await store.addFolder(path: docs.path, bookmark: nil)
+        let first = await engine.run(folders: [folder], options: .default,
+                                     configuration: configuration, force: true)
+        #expect(first.processed == 1)
+        // Simulate an unavailable volume using only the isolated test folder.
+        try FileManager.default.moveItem(at: docs, to: root.appendingPathComponent("Offline"))
+        var options = IndexingOptions.default
+        options.excludedPatterns = ["sample.txt"]
+        let unavailable = await engine.run(folders: [folder], options: options,
+                                           configuration: configuration, force: false)
+        #expect(unavailable.removed == 0)
+        #expect(!unavailable.warnings.isEmpty)
+        let hits = try await store.keywordSearch(query: "synthetic", filters: SearchFilters())
+        #expect(hits.count == 1)
+    }
+
+    @Test("Overlapping selection retains the same indexed file and notes when another root admits it")
+    func overlappingRootKeepsEligibleFile() async throws {
+        let (root, docs, store, engine) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = docs.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try "Sample useful text.".write(to: nested.appendingPathComponent("sample.txt"),
+                                          atomically: true, encoding: .utf8)
+        let parent = try await store.addFolder(path: docs.path, bookmark: nil)
+        let child = try await store.addFolder(path: nested.path, bookmark: nil)
+        let first = await engine.run(folders: [parent, child], options: .default,
+                                     configuration: configuration, force: true)
+        #expect(first.processed == 1)
+        let earlier = try await store.libraryFiles()
+        let file = try #require(earlier.first)
+        #expect(file.folderID == parent.id)
+        _ = try await store.addNote(fileID: file.id, text: "Synthetic note")
+        _ = try await store.togglePin(fileID: file.id)
+        var options = IndexingOptions.default
+        options.excludedPatterns = ["nested/sample.txt"]
+        let next = await engine.run(folders: [parent, child], options: options,
+                                    configuration: configuration, force: false)
+        #expect(next.removed == 0)
+        let later = try await store.libraryFiles()
+        #expect(later.count == 1)
+        #expect(later.first?.id == file.id)
+        #expect(later.first?.folderID == child.id)
+        #expect(later.first?.isPinned == true)
+        let notes = try await store.notes(forFileID: file.id)
+        #expect(notes.count == 1)
+    }
+}
