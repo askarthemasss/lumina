@@ -51,6 +51,17 @@ enum InferenceError: LocalizedError {
 ///
 /// The client refuses non-loopback endpoints so that the app's privacy
 /// promise is enforced in code, not just in the UI.
+// Reject every redirect, including same-host redirects: no request body may
+// be replayed to an unexpected destination by Foundation.
+final class LocalInferenceRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 final class LocalInferenceClient: Sendable {
     let runtime: RuntimeKind
     let baseURL: URL
@@ -66,16 +77,17 @@ final class LocalInferenceClient: Sendable {
         self.runtime = configuration.runtime
         self.baseURL = url
 
-        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        let sessionConfiguration = session?.configuration ?? URLSessionConfiguration.ephemeral
         sessionConfiguration.timeoutIntervalForRequest = 600
         sessionConfiguration.timeoutIntervalForResource = 3_600
         sessionConfiguration.waitsForConnectivity = false
         sessionConfiguration.urlCache = nil
-        self.session = session ?? URLSession(configuration: sessionConfiguration)
+        self.session = URLSession(configuration: sessionConfiguration, delegate: LocalInferenceRedirectPolicy(), delegateQueue: nil)
     }
 
     static func isLoopback(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(), url.user == nil, url.password == nil else { return false }
         return host == "localhost"
             || host == "127.0.0.1"
             || host == "::1"
@@ -465,22 +477,22 @@ final class LocalInferenceClient: Sendable {
 
     // MARK: HTTP helpers
 
-    private func makeRequest(path: String, method: String = "POST", body: [String: Any]? = nil, timeout: TimeInterval = 600) throws -> URLRequest {
-        var normalizedPath = path
-        if runtime == .openAICompatible,
-           baseURL.path.hasSuffix("/v1"),
-           normalizedPath.hasPrefix("/v1/") {
-            normalizedPath = String(normalizedPath.dropFirst(3))
-        }
+    func makeRequest(path: String, method: String = "POST", body: [String: Any]? = nil, timeout: TimeInterval = 600) throws -> URLRequest {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw InferenceError.invalidEndpoint
         }
         var basePath = components.path
-        if basePath.hasSuffix("/") { basePath.removeLast() }
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        var normalizedPath = path
+        if runtime == .openAICompatible,
+           basePath.hasSuffix("/v1"),
+           normalizedPath.hasPrefix("/v1/") {
+            normalizedPath = String(normalizedPath.dropFirst(3))
+        }
         components.path = basePath + normalizedPath
         components.query = nil
         components.fragment = nil
-        guard let url = components.url else {
+        guard let url = components.url, Self.isLoopback(url) else {
             throw InferenceError.invalidEndpoint
         }
         var request = URLRequest(url: url)

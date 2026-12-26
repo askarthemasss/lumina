@@ -1537,3 +1537,201 @@ struct ExclusionReconciliationTests {
         #expect(semantic.first?.file.folderID == child.id)
     }
 }
+
+
+@Suite("Local inference transport policy")
+struct LocalInferenceTransportTests {
+    @Test("HTTP redirect delegate rejects local and remote targets without dispatching requests")
+    func rejectsEveryRedirect() async throws {
+        let local = try #require(URL(string: "http://127.0.0.1:8080/v1/models"))
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: local)
+        defer { session.invalidateAndCancel() }
+        let response = try #require(HTTPURLResponse(url: local, statusCode: 307, httpVersion: "HTTP/1.1", headerFields: nil))
+        for address in ["http://127.0.0.1:9000/other", "https://example.invalid/"] {
+            let url = try #require(URL(string: address))
+            let redirected: URLRequest? = await withCheckedContinuation { continuation in
+                LocalInferenceRedirectPolicy().urlSession(session, task: task,
+                    willPerformHTTPRedirection: response, newRequest: URLRequest(url: url)) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            #expect(redirected == nil)
+        }
+        #expect(!LocalInferenceClient.isLoopback(URL(string: "ftp://localhost/")!))
+        #expect(!LocalInferenceClient.isLoopback(URL(string: "http://user@localhost/")!))
+    }
+
+    @Test("Compatible API prefix is normalized with root, proxy, and trailing-slash bases")
+    func compatiblePaths() throws {
+        for (base, prefix) in [
+            ("http://localhost:8080", "/v1"),
+            ("http://localhost:8080/", "/v1"),
+            ("http://localhost:8080/v1", "/v1"),
+            ("http://localhost:8080/v1/", "/v1"),
+            ("http://localhost:8080/proxy/v1/", "/proxy/v1"),
+            ("http://localhost:8080/proxy/", "/proxy/v1")
+        ] {
+            let client = try LocalInferenceClient(configuration: InferenceConfiguration(
+                runtime: .openAICompatible, endpoint: base, embeddingModel: "synthetic", chatModel: "synthetic"
+            ))
+            for endpoint in ["/models", "/embeddings", "/chat/completions"] {
+                let request = try client.makeRequest(path: "/v1" + endpoint)
+                #expect(request.url?.path == prefix + endpoint)
+            }
+        }
+    }
+}
+
+@Suite("Grounded context budget")
+struct GroundedContextTests {
+    private func hit(_ id: Int64, text: String) -> SearchHit {
+        let file = IndexedFile(id: id, folderID: nil, path: "/synthetic/\(id).txt", name: "\(id).txt",
+            kind: .text, fileSize: Int64(text.utf8.count), modifiedAt: Date(), indexedAt: Date(),
+            pageCount: nil, duration: nil, thumbnailPath: nil, chunkCount: 1, isPinned: false,
+            hasEmbeddings: false, errorMessage: nil)
+        return SearchHit(id: id, file: file, snippet: text, fullText: text, locator: ContentLocator(),
+            semanticScore: nil, keywordScore: 1, score: 1, matchCount: 1, isExactNameMatch: false)
+    }
+
+    @Test("Answer and Compare retrieval counts only cite included blocks")
+    func contextSourcesMatch() {
+        for count in [8, 10] {
+            let hits = (1...count).map { hit(Int64($0), text: String(repeating: "x", count: 1400)) }
+            let (sources, blocks) = RAGService.boundedContext(hits: hits)
+            #expect(sources.count == 6)
+            #expect(sources.map(\.citation.chunkID) == Array(Int64(1)...Int64(6)))
+            #expect(blocks.joined(separator: "\n\n").count <= 9000)
+            #expect(blocks.last?.hasPrefix("[6]") == true)
+        }
+    }
+
+    @Test("Oversized first source is truncated along with its citation")
+    func oversizedSource() {
+        let (sources, blocks) = RAGService.boundedContext(hits: [hit(1, text: String(repeating: "A", count: 9_500))], limit: 64)
+        #expect(sources.count == 1)
+        #expect(blocks.joined(separator: "\n\n").count == 64)
+        #expect(sources.first?.fullText == sources.first?.citation.quote)
+        #expect(blocks.first?.hasSuffix(sources.first?.fullText ?? "") == true)
+    }
+}
+
+@Suite("Office package safety")
+struct OfficePackageTests {
+    private func fixture(_ directory: URL, invalidTarget: Bool = false) throws -> URL {
+        let content = directory.appendingPathComponent("package")
+        let slideNamespace = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        let relationshipNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        let xml = """
+        <p:presentation xmlns:p="\(slideNamespace)" xmlns:rel="\(relationshipNamespace)">
+          <p:sldIdLst><p:sldId id="258" rel:id="r2"/><p:sldId id="257" rel:id="r1"/></p:sldIdLst>
+        </p:presentation>
+        """
+        let relationships = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="r1" Type="\(relationshipNamespace)/slide" Target="slides/slide1.xml"/>
+          <Relationship Id="r2" Type="\(relationshipNamespace)/slide" Target="\(invalidTarget ? "missing.xml" : "slides/slide2.xml")"/>
+        </Relationships>
+        """
+        var entries = ["ppt/presentation.xml": xml, "ppt/_rels/presentation.xml.rels": relationships]
+        for (name, text) in [("slide1", "Second displayed"), ("slide2", "First displayed"), ("slide3", "Unreferenced")] {
+            entries["ppt/slides/\(name).xml"] = "<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:t>\(text)</a:t></a:p>"
+        }
+        for (name, text) in entries {
+            let file = content.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let archive = directory.appendingPathComponent("sample.pptx")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.currentDirectoryURL = content
+        process.arguments = ["-q", "-r", archive.path, "ppt"]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0)
+        return archive
+    }
+
+    @Test("DOCX preserves adjacent formatted text runs and true paragraph separators")
+    func documentRunBoundaries() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let content = directory.appendingPathComponent("package")
+        let file = content.appendingPathComponent("word/document.xml")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let xml = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body><w:p><w:r><w:t>micro</w:t></w:r><w:r><w:t>scope</w:t></w:r>
+        <w:r><w:t xml:space="preserve"> works</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>
+        """
+        try xml.write(to: file, atomically: true, encoding: .utf8)
+        let archive = directory.appendingPathComponent("sample.docx")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.currentDirectoryURL = content
+        process.arguments = ["-q", "-r", archive.path, "word"]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0)
+        let sections = try OfficeTextExtractor.sections(url: archive)
+        #expect(sections.map(\.text) == ["microscope works\nSecond paragraph"])
+    }
+
+    @Test("Presentation order follows relationships and ignores unreferenced slides")
+    func orderedSlides() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try fixture(directory)
+        let sections = try OfficeTextExtractor.sections(url: archive)
+        #expect(sections.map(\.text) == ["First displayed", "Second displayed"])
+        #expect(sections.map(\.page) == [1, 2])
+    }
+
+    @Test("Missing slide relationship is rejected")
+    func malformedRelationships() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try fixture(directory, invalidTarget: true)
+        #expect(throws: OfficeExtractionError.self) { try OfficeTextExtractor.sections(url: archive) }
+    }
+
+    @Test("Archive limits are enforced using a tiny synthetic package")
+    func archiveLimits() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try fixture(directory)
+        for limits in [
+            OfficeTextExtractor.ArchiveLimits(memberBytes: 16),
+            OfficeTextExtractor.ArchiveLimits(totalBytes: 32),
+            OfficeTextExtractor.ArchiveLimits(entries: 1),
+            OfficeTextExtractor.ArchiveLimits(seconds: 0)
+        ] {
+            do {
+                _ = try OfficeTextExtractor.sections(url: archive, limits: limits)
+                Issue.record("Expected safe resource limit")
+            } catch OfficeExtractionError.resourceLimit {
+                // Expected; no expanded data retained.
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: archive.path))
+    }
+
+    @Test("Cancelled Office indexing throws cancellation")
+    func cancelledArchive() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try fixture(directory)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try OfficeTextExtractor.sections(url: archive)
+        }
+        do {
+            _ = try await task.value
+            Issue.record("Expected cancellation")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
+}
