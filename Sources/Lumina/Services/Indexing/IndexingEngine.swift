@@ -90,7 +90,7 @@ actor IndexingEngine {
         }
 
         var candidatesByPath: [String: FileCandidate] = [:]
-        var folderSeenPaths: [Int64: Set<String>] = [:]
+        var folderEligiblePaths: [Int64: Set<String>] = [:]
         var cleanupFolders: [IndexedFolder] = []
 
         do {
@@ -129,7 +129,7 @@ actor IndexingEngine {
                     continue
                 }
 
-                folderSeenPaths[folder.id] = report.seenPaths
+                folderEligiblePaths[folder.id] = report.seenPaths
                 if report.inaccessible == 0 {
                     cleanupFolders.append(folder)
                 }
@@ -145,9 +145,12 @@ actor IndexingEngine {
             // never erase a valid index.
             for folder in cleanupFolders {
                 try Task.checkCancellation()
-                guard let seen = folderSeenPaths[folder.id] else { continue }
+                guard let eligible = folderEligiblePaths[folder.id] else { continue }
                 let existing = try await store.fileIDsAndPaths(folderID: folder.id)
-                let stale = existing.filter { !seen.contains($0.path) }
+                // A nested/overlapping selected folder may still admit a path
+                // excluded by this folder's relative rules. Preserve its row
+                // so saveFile can transfer ownership without dropping notes.
+                let stale = existing.filter { !eligible.contains($0.path) && candidatesByPath[$0.path] == nil }
                 try Task.checkCancellation()
                 if !stale.isEmpty {
                     try await store.deleteFiles(ids: stale.map(\.id))
@@ -182,6 +185,10 @@ actor IndexingEngine {
                        candidate: candidate,
                        embeddingModel: embeddingsAvailable ? embeddingName : nil
                    ) {
+                    if existing.folderID != candidate.folderID {
+                        try Task.checkCancellation()
+                        try await store.reassignFile(id: existing.id, toFolderID: candidate.folderID)
+                    }
                     progress.filesProcessed += 1
                     progress.filesSkipped += 1
                     summary.skipped += 1

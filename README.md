@@ -153,7 +153,7 @@ The packaging script assembles a minimal `.app`, compiles the generated `.icns`,
 ./scripts/test.sh
 ```
 
-The suite uses **Swift Testing**: 40 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, cancellation, conversation streaming ownership, and Ollama/OpenAI-compatible streaming parsers. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
+The suite uses **Swift Testing**: 43 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, and Ollama/OpenAI-compatible streaming parsers. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
 
 To check the real onboarding path against Ollama on this Mac:
 
@@ -316,6 +316,8 @@ Final Cut Libraries
 ```
 
 Indexing skips `.git`, `node_modules`, build output, package internals, virtual environments, caches, Photos libraries, and Final Cut bundles by default.
+
+After changing exclusion, file-size, or file-type rules, run **Index now** (or let automatic indexing run). A complete scan retires previously indexed files that no longer qualify in any scanned selected folder, including their passages, vectors, file-linked notes and pins; original files remain untouched. An incomplete or unavailable folder scan preserves its existing index. Standalone notes and already saved conversations/citations are historical records; use **Settings → Privacy → Reset Index** to remove those derived records too.
 
 ## Troubleshooting
 

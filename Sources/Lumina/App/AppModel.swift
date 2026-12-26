@@ -573,6 +573,9 @@ final class AppModel {
             )
             pollTask.cancel()
             self.indexingProgress = await engine.snapshot()
+            if summary.removed > 0 {
+                await self.cleanOrphanedThumbnails()
+            }
             self.isIndexing = false
             self.lastIndexSummary = summary
             self.lastIndexCompletedAt = Date()
@@ -698,7 +701,8 @@ final class AppModel {
     private func cleanOrphanedThumbnails() async {
         // Thumbnails are content-addressed and cheap to regenerate. Removing
         // unreferenced files here keeps privacy guarantees after folder removal.
-        let known = (try? await store.referencedThumbnailPaths()) ?? []
+        // A failed reference query cannot prove that any thumbnail is orphaned.
+        guard let known = try? await store.referencedThumbnailPaths() else { return }
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: thumbnailsDirectory,
             includingPropertiesForKeys: nil
