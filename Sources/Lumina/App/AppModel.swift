@@ -103,6 +103,7 @@ final class AppModel {
     private var indexTask: Task<Void, Never>?
     private var autoScanTask: Task<Void, Never>?
     private var hasBootstrapped = false
+    private var isResettingData = false
 
     // Timeline
     var timelineItems: [TimelineItem] = []
@@ -387,6 +388,7 @@ final class AppModel {
     }
 
     func addFolder(url: URL, bookmark: Data? = nil) async {
+        guard !isResettingData else { return }
         do {
             _ = try await store.addFolder(path: url.path, bookmark: bookmark)
             await refreshFolders()
@@ -528,6 +530,7 @@ final class AppModel {
     // MARK: Indexing
 
     func startIndexing(force: Bool = false, userInitiated: Bool = true) {
+        guard !isResettingData else { return }
         guard !isIndexing else {
             if userInitiated { infoMessage = "Indexing is already running." }
             return
@@ -603,42 +606,66 @@ final class AppModel {
     }
 
     func resetIndex() async {
+        guard !isResettingData else { return }
+        isResettingData = true
+        defer { isResettingData = false }
         await stopIndexing()
+        await stopAllChatWork()
         do {
             try await store.resetIndex()
-            try? clearDirectoryContents(thumbnailsDirectory)
+            clearDerivedPresentation()
             await refreshLibrary()
             await refreshTimeline()
-            infoMessage = "Index cleared. Your folders are still selected."
+            try clearDirectoryContents(thumbnailsDirectory)
+            infoMessage = "Index and local notes/conversations cleared. Your folders are still selected."
         } catch {
-            present(error, title: "Couldn't reset the index")
+            present(error, title: "Couldn't completely reset the index")
         }
     }
 
     func eraseAllData() async {
+        guard !isResettingData else { return }
+        isResettingData = true
+        defer { isResettingData = false }
         await stopIndexing()
         pullTask?.cancel()
-        chatTask?.cancel()
+        await stopAllChatWork()
         do {
             try await store.eraseAllContent()
-            try? clearDirectoryContents(thumbnailsDirectory)
             settings.resetPreferences()
-            route = .home
-            activeConversation = nil
-            chatMessages = []
-            chatSources = []
-            conversations = []
-            timelineItems = []
-            notes = []
-            recentFiles = []
-            pinnedFiles = []
-            stats = .empty
+            clearDerivedPresentation()
             await refreshFolders()
             await refreshSetup()
+            try clearDirectoryContents(thumbnailsDirectory)
             infoMessage = "All local Lumina data has been erased."
         } catch {
-            present(error, title: "Couldn't erase data")
+            present(error, title: "Couldn't completely erase data")
         }
+    }
+
+    private func clearDerivedPresentation() {
+        route = .home
+        pendingSearchQuery = nil
+        pendingLibraryFileID = nil
+        activeConversation = nil
+        chatMessages = []
+        chatSources = []
+        chatError = nil
+        streamingText = ""
+        isStreaming = false
+        conversations = []
+        timelineItems = []
+        notes = []
+        recentFiles = []
+        pinnedFiles = []
+        indexedEmbeddingModels = []
+        stats = .empty
+    }
+
+    private func stopAllChatWork() async {
+        guard let task = chatTask else { return }
+        task.cancel()
+        await task.value
     }
 
     func openDataFolder() {
@@ -662,9 +689,17 @@ final class AppModel {
 
     private func clearDirectoryContents(_ url: URL) throws {
         let contents = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+        // Do not report a complete privacy reset when a thumbnail could
+        // not be removed. Attempt all entries before surfacing the first error.
+        var firstError: Error?
         for item in contents {
-            try? FileManager.default.removeItem(at: item)
+            do {
+                try FileManager.default.removeItem(at: item)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
+        if let firstError { throw firstError }
     }
 
     // MARK: Timeline & notes
@@ -683,7 +718,7 @@ final class AppModel {
     @discardableResult
     func addNote(text: String, fileID: Int64? = nil) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !isResettingData, !trimmed.isEmpty else { return false }
         do {
             _ = try await store.addNote(fileID: fileID, text: trimmed)
             await refreshTimeline()
@@ -767,7 +802,7 @@ final class AppModel {
 
     func sendMessage(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStreaming else { return }
+        guard !isResettingData, !trimmed.isEmpty, !isStreaming else { return }
         chatError = nil
         chatSources = []
         streamingText = ""
