@@ -180,6 +180,17 @@ xcodebuild -project Lumina.xcodeproj -scheme Lumina -destination 'platform=macOS
 
 See [repository guidance](AGENTS.md) for the contribution/review checklist and [security reporting](SECURITY.md) for private vulnerability disclosures. The stable CI job is **Build and test**; it verifies both SwiftPM and Xcode without enabling the opt-in live tests or publishing a release.
 
+### GitHub Actions and distribution
+
+Lumina is a native macOS app, **not a hosted web application**. No Cloudflare or Vercel deployment is configured. SQLite data stays on the Mac, and inference uses the configured local loopback model runtime.
+
+| Workflow | Job | Trigger | Behavior |
+| --- | --- | --- | --- |
+| [CI](.github/workflows/ci.yml) | Build and test | Pull request, push to `main`, manual dispatch | GitHub-hosted `macos-15`; SwiftPM build and tests, XcodeGen, native Xcode test; 30-minute timeout, read-only token, superseded runs canceled by ref |
+| [Release](.github/workflows/release.yml) | Build, sign, notarize, publish | Push of a `v*` tag, manual dispatch with an existing tag | GitHub-hosted `macos-15`; sign, package, notarize, verify, publish DMG; 60-minute timeout; requires Apple Developer ID/notarization credentials |
+
+CI does not sign or publish a release, run live inference, or use personal files. The release workflow is configured but a downloadable signed/notarized DMG is not yet verified; see [release instructions](docs/RELEASING.md). Do not tag or dispatch releases without approval. [Dependabot](.github/dependabot.yml) proposes weekly GitHub Actions version updates, limited to two open version-update PRs; routine major updates are ignored and security-update eligibility is retained. Changes must pass exact-head CI and Codex review before normal merge.
+
 The wrapper exists because a Command Line Tools-only installation keeps `Testing.framework` outside SwiftPM's default framework search path. It adds that path only when it is needed.
 
 ## Model setup
