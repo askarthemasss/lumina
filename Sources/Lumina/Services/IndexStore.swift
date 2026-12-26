@@ -311,6 +311,16 @@ actor IndexStore {
         return results
     }
 
+    /// A path may remain eligible through another overlapping selected root.
+    /// Updating ownership alone preserves chunks, vectors, notes and pins.
+    func reassignFile(id: Int64, toFolderID folderID: Int64) throws {
+        try Task.checkCancellation()
+        let statement = try db.prepare("UPDATE files SET folder_id = ? WHERE id = ?")
+        statement.bind(1, folderID)
+        statement.bind(2, id)
+        try statement.step()
+    }
+
     func saveFile(_ input: FileWriteInput, chunks: [ChunkWriteInput]) throws -> Int64 {
         try Task.checkCancellation()
         let now = Date().timeIntervalSince1970
