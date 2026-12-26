@@ -675,6 +675,19 @@ final class AppModel {
         let tasks = Array(chatTasks.values)
         for task in tasks { task.cancel() }
         for task in tasks { await task.value }
+        // Completion callbacks cannot own the view during a privacy reset.
+        // Settle the visible state here too, so a failed reset cannot leave a
+        // permanently busy composer or a stale in-flight history load.
+        activeChatRequestID = nil
+        chatViewID = UUID()
+        isLoadingConversation = false
+        isStreaming = false
+        streamingText = ""
+        if let conversation = activeConversation,
+           let messages = try? await store.messages(conversationID: conversation.id) {
+            chatMessages = messages
+            chatSources = messages.last(where: { $0.role == .assistant })?.citations ?? []
+        }
     }
 
     func openDataFolder() {
