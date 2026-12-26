@@ -1653,6 +1653,32 @@ struct OfficePackageTests {
         return archive
     }
 
+    @Test("DOCX preserves adjacent formatted text runs and true paragraph separators")
+    func documentRunBoundaries() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let content = directory.appendingPathComponent("package")
+        let file = content.appendingPathComponent("word/document.xml")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let xml = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body><w:p><w:r><w:t>micro</w:t></w:r><w:r><w:t>scope</w:t></w:r>
+        <w:r><w:t xml:space="preserve"> works</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>
+        """
+        try xml.write(to: file, atomically: true, encoding: .utf8)
+        let archive = directory.appendingPathComponent("sample.docx")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.currentDirectoryURL = content
+        process.arguments = ["-q", "-r", archive.path, "word"]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0)
+        let sections = try OfficeTextExtractor.sections(url: archive)
+        #expect(sections.map(\.text) == ["microscope works\nSecond paragraph"])
+    }
+
     @Test("Presentation order follows relationships and ignores unreferenced slides")
     func orderedSlides() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
