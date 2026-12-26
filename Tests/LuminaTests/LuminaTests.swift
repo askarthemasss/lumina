@@ -858,26 +858,61 @@ final class IndexStoreTests {
         #expect(timeline.contains { $0.kind == .conversation })
     }
 
-    @Test("Resetting the index keeps the selected folders")
+    @Test("Resetting the index clears derived content and keeps selected folders and originals")
     func resetIndexKeepsFolders() async throws {
         let folder = try await store.addFolder(
             path: directory.appendingPathComponent("Keep").path,
             bookmark: nil
         )
-        _ = try await saveFile(
+        let original = directory.appendingPathComponent("Disposable.txt")
+        let originalText = "Temporary searchable content."
+        try originalText.write(to: original, atomically: true, encoding: .utf8)
+        let fileID = try await saveFile(
             folderID: folder.id,
             name: "Disposable.txt",
             kind: .text,
-            text: "Temporary searchable content."
+            text: originalText,
+            embedding: [1, 0],
+            model: "test-embedding"
         )
+        _ = try await store.togglePin(fileID: fileID)
+        _ = try await store.addNote(fileID: fileID, text: "Linked note")
+        _ = try await store.addNote(fileID: nil, text: "Standalone note")
+        let conversation = try await store.createConversation(mode: .answer)
+        let citation = Citation(
+            chunkID: 1, fileID: fileID, fileName: "Disposable.txt",
+            filePath: original.path, kind: .text, locator: ContentLocator(),
+            quote: originalText, relevance: 1
+        )
+        _ = try await store.appendMessage(
+            conversationID: conversation.id,
+            role: .assistant,
+            content: "Synthetic response [1]",
+            citations: [citation]
+        )
+        let before = try await store.messages(conversationID: conversation.id)
+        #expect(before.first?.citations.count == 1)
 
         try await store.resetIndex()
         let stats = try await store.stats()
         #expect(stats.fileCount == 0)
         #expect(stats.chunkCount == 0)
+        #expect(stats.embeddedChunkCount == 0)
+        let notes = try await store.notes()
+        let conversations = try await store.conversations()
+        let messages = try await store.messages(conversationID: conversation.id)
+        let pinned = try await store.pinnedFiles()
+        let hits = try await store.keywordSearch(query: "searchable", filters: SearchFilters())
+        #expect(notes.isEmpty)
+        #expect(conversations.isEmpty)
+        #expect(messages.isEmpty)
+        #expect(pinned.isEmpty)
+        #expect(hits.isEmpty)
         let folders = try await store.folders()
         #expect(folders.count == 1)
         #expect(folders.first?.id == folder.id)
+        let preserved = try String(contentsOf: original, encoding: .utf8)
+        #expect(preserved == originalText)
     }
 
     @Test("Erasing all content clears files, folders, notes, and conversations")
