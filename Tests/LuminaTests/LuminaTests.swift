@@ -332,6 +332,13 @@ struct SearchQueryTests {
         )
     }
 
+    @Test("Exact phrase queries preserve repeated tokens")
+    func exactPhrasePreservesRepeats() {
+        #expect(IndexStore.ftsQuery(from: "very very good", exactPhrase: true) == "\"very very good\"")
+        #expect(IndexStore.ftsQuery(from: "the, the fog", exactPhrase: true) == "\"the the fog\"")
+        #expect(IndexStore.ftsQuery(from: "very very good", exactPhrase: false) == "\"good\"")
+    }
+
     @Test("Embedded quotes are stripped")
     func ftsQueryEscapesEmbeddedQuotes() {
         #expect(
@@ -707,6 +714,21 @@ final class IndexStoreTests {
 
     deinit {
         try? FileManager.default.removeItem(at: directory)
+    }
+
+    @Test("Exact phrase FTS excludes a file with only one occurrence of a repeated word")
+    func repeatedWordPhraseSearch() async throws {
+        let folder = try await store.addFolder(path: directory.path, bookmark: nil)
+        let match = try await saveFile(
+            folderID: folder.id, name: "Repeated.txt", kind: .text, text: "This is very very good."
+        )
+        _ = try await saveFile(
+            folderID: folder.id, name: "Ordinary.txt", kind: .text, text: "This is very good."
+        )
+        var filters = SearchFilters()
+        filters.exactPhrase = true
+        let hits = try await store.keywordSearch(query: "very very good", filters: filters)
+        #expect(hits.map { $0.file.id } == [match])
     }
 
     @Test("Keyword, semantic, filename, and filtered search work together")
