@@ -119,8 +119,6 @@ Lumina deliberately does not bundle models. They are large, they update independ
 ```bash
 git clone https://github.com/askarthemasss/lumina.git
 cd lumina
-brew install xcodegen       # only needed if you change project.yml
-xcodegen generate
 open Lumina.xcodeproj
 ```
 
@@ -130,7 +128,14 @@ In Xcode:
 2. Choose your development team. The app is intentionally unsandboxed (see [Privacy](#privacy-and-data)).
 3. Run with **⌘R**.
 
-`project.yml` is the source of truth for the Xcode project. Regenerate `Lumina.xcodeproj` after changing target settings or adding resource folders.
+The generated `Lumina.xcodeproj` is checked in, so XcodeGen is not needed for a regular source build. If you change `project.yml`, target settings or source/resource membership, install XcodeGen and regenerate the project:
+ 
+```bash
+brew install xcodegen
+xcodegen generate
+```
+ 
+`project.yml` remains the source of truth for the Xcode project.
 
 ### Swift Package Manager (quick local build)
 
@@ -148,7 +153,7 @@ The packaging script assembles a minimal `.app`, compiles the generated `.icns`,
 ./scripts/test.sh
 ```
 
-The suite uses **Swift Testing**: 31 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, and Ollama/OpenAI-compatible streaming parsers. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
+The suite uses **Swift Testing**: 38 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, cancellation, conversation streaming ownership, and Ollama/OpenAI-compatible streaming parsers. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
 
 To check the real onboarding path against Ollama on this Mac:
 
@@ -164,7 +169,7 @@ To regenerate the README screenshots:
 LUMINA_RENDER_SNAPSHOTS=1 ./scripts/test.sh
 ```
 
-The third opt-in test renders the shipping views offscreen with a synthetic library. It needs no Screen Recording permission and produces `docs/screenshots/*.png` at 3200 × 2000.
+The fourth opt-in test (separate from the three live Ollama tests) renders the shipping views offscreen with a synthetic library. It needs no Screen Recording permission and produces `docs/screenshots/*.png` at 3200 × 2000.
 
 The wrapper exists because a Command Line Tools-only installation keeps `Testing.framework` outside SwiftPM's default framework search path. It adds that path only when it is needed.
 
@@ -251,7 +256,7 @@ Lumina was built so that the privacy claim is a property of the code, not a prom
   └── thumbnails/
   ```
 
-  Preferences live in `UserDefaults` under `lumina.settings.v1`. **Settings → Privacy** can open the folder, reset the index (keeps folders and preferences), or erase everything.
+  Preferences live in `UserDefaults` under `lumina.settings.v1`. **Settings → Privacy** can open the folder, reset the index and remove all derived files, passages, vectors, thumbnails, pins, notes and conversations (keeps selected folders and preferences), or erase everything including folders and preferences. Neither action removes original files.
 
 ### Why isn't Lumina sandboxed?
 
@@ -267,6 +272,7 @@ The trade-off is explicit: a sandboxed build would be safer by default for untru
 ### Limitations worth knowing
 
 - **The SQLite database is not encrypted by Lumina.** FileVault protects the disk at rest. Anyone with access to your unlocked Mac and your home folder can read the index.
+- **Paused folders retain indexed content.** Pausing a folder stops subsequent scans of that folder, but previously indexed material remains available for search and chat. Remove the folder or reset the index to clear that indexed material; reset also clears notes/conversations as described above.
 - **Backups include the index.** If you back up `~/Library/Application Support`, conversations and extracted text go with it.
 - **No continuous screen capture.** Lumina indexes screenshots you already have; it does not record your screen.
 - **No automatic media clustering or folder reorganization.** Media organization is browsing, filtering, thumbnails, pins, and notes.
@@ -330,7 +336,7 @@ The passages may not exist yet, or the model is not installed. Check Library sta
 Vectors are tied to the embedding model that produced them. Lumina warns about the mismatch; reindex to rebuild them.
 
 **A folder shows no files.**  
-Confirm the folder is enabled and not covered by an exclusion. Hidden files and unsupported extensions are skipped by design. Large files above the configured limit are skipped.
+Confirm the folder is enabled for scanning and not covered by an exclusion. Pausing stops new scans but retains previously indexed searchable content. Hidden files and unsupported extensions are skipped by design. Large files above the configured limit are skipped.
 
 **The global shortcut does nothing.**  
 Open Settings → General and choose another preset. Another app may own the combination; macOS does not report which one.
