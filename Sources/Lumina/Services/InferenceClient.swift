@@ -435,6 +435,7 @@ final class LocalInferenceClient: Sendable {
         for try await token in streamChat(model: model, messages: messages, options: options) {
             result += token
         }
+        try Task.checkCancellation()
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
