@@ -129,7 +129,7 @@ enum OfficeTextExtractor {
             let text = try XMLTextCollector.collect(
                 data: data,
                 captureElements: ["t"],
-                breakElements: []
+                breakElements: ["si"]
             )
             let cleaned = TextChunker.normalizedWhitespace(text)
             if !cleaned.isEmpty {
@@ -147,7 +147,7 @@ enum OfficeTextExtractor {
             let text = try XMLTextCollector.collect(
                 data: data,
                 captureElements: ["t", "v"],
-                breakElements: ["row"]
+                breakElements: ["c", "row"]
             )
             let cleaned = TextChunker.normalizedWhitespace(text)
             if !cleaned.isEmpty {
@@ -162,7 +162,7 @@ enum OfficeTextExtractor {
         _ = try archive.list()
         let data = try archive.read(entry: "content.xml")
         let text = try XMLTextCollector.collect(
-            data: data, captureElements: ["p", "h"], breakElements: ["p", "h"]
+            data: data, captureElements: ["p", "h"], breakElements: ["p", "h", "tab", "line-break"]
         )
         let cleaned = TextChunker.normalizedWhitespace(text)
         guard !cleaned.isEmpty else { throw OfficeExtractionError.emptyDocument }
@@ -374,8 +374,8 @@ private final class PresentationOrder: NSObject, XMLParserDelegate {
 private final class XMLTextCollector: NSObject, XMLParserDelegate {
     private let captureElements: Set<String>
     private let breakElements: Set<String>
-    private var capturing = false
-    private var current = ""
+    private var depth = 0
+    private var captureDepth: Int?
     private var pieces: [String] = []
 
     private init(captureElements: Set<String>, breakElements: Set<String>) {
@@ -384,10 +384,7 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
     }
 
     static func collect(data: Data, captureElements: Set<String>, breakElements: Set<String>) throws -> String {
-        let collector = XMLTextCollector(
-            captureElements: captureElements,
-            breakElements: breakElements
-        )
+        let collector = XMLTextCollector(captureElements: captureElements, breakElements: breakElements)
         let parser = XMLParser(data: data)
         parser.delegate = collector
         parser.shouldProcessNamespaces = true
@@ -395,8 +392,7 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         let parsed = parser.parse()
         try Task.checkCancellation()
         guard parsed else { throw OfficeExtractionError.unzipFailed }
-        let text = collector.pieces.joined(separator: " ")
-        return text
+        return collector.pieces.joined()
     }
 
     func parser(
@@ -407,15 +403,22 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         if Task.isCancelled { parser.abortParsing(); return }
-        if captureElements.contains(elementName) {
-            capturing = true
-            current = ""
+        depth += 1
+        if captureDepth == nil, captureElements.contains(elementName) {
+            captureDepth = depth
+        }
+        // OpenDocument stores repeated spaces as explicit text:s elements.
+        if captureDepth != nil, elementName == "s",
+           namespaceURI == "urn:oasis:names:tc:opendocument:xmlns:text:1.0" {
+            let count = attributeDict.first(where: { $0.key == "c" || $0.key.hasSuffix(":c") })?.value
+                .flatMap(Int.init) ?? 1
+            pieces.append(String(repeating: " ", count: min(max(count, 1), 10_000)))
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if Task.isCancelled { parser.abortParsing(); return }
-        if capturing { current += string }
+        if captureDepth != nil { pieces.append(string) }
     }
 
     func parser(
@@ -424,14 +427,10 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
-        if captureElements.contains(elementName) {
-            capturing = false
-            let value = current.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty { pieces.append(value) }
-            current = ""
-        }
+        if captureDepth == depth { captureDepth = nil }
         if breakElements.contains(elementName) {
-            pieces.append("\n")
+            pieces.append(elementName == "tab" ? "\t" : "\n")
         }
+        depth -= 1
     }
 }
