@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a reproducible Lumina bug using synthetic data.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include personal file names, document text, private paths, credentials, or vulnerability details. See SECURITY.md for security reporting.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction using synthetic data
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Lumina version or commit, macOS version, and inference runtime (if relevant)
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized evidence or error messages
+    validations:
+      required: false
