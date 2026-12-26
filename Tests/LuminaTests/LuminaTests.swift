@@ -1010,11 +1010,13 @@ private actor ControlledRAGService: RAGServing {
     private let blocked: Set<String>
     private var waiting: [String: CheckedContinuation<Void, Never>] = [:]
     private var continuations: [String: AsyncThrowingStream<String, Error>.Continuation] = [:]
+    private var histories: [String: [ChatMessage]] = [:]
 
     init(blocked: Set<String>) { self.blocked = blocked }
 
     func prepare(question: String, mode: ChatMode, history: [ChatMessage],
                  configuration: InferenceConfiguration) async -> RAGRequest {
+        histories[question] = history
         if blocked.contains(question) {
             await withCheckedContinuation { continuation in
                 waiting[question] = continuation
@@ -1045,6 +1047,7 @@ private actor ControlledRAGService: RAGServing {
         return pair.stream
     }
 
+    func history(for question: String) -> [ChatMessage] { histories[question] ?? [] }
     func isWaiting(_ question: String) -> Bool { waiting[question] != nil }
     func isStreaming(_ question: String) -> Bool { continuations[question] != nil }
     func release(_ question: String) { waiting.removeValue(forKey: question)?.resume() }
@@ -1166,6 +1169,45 @@ struct ChatOwnershipTests {
         #expect(model.chatMessages.last?.content == "New response")
         await model.selectConversation(delayed)
         #expect(model.chatMessages.map(\.content) == ["Delayed", "Stopped."])
+    }
+
+    @Test("Reopening a conversation waits for its retired response before follow-up")
+    func reselectWaitsForRetiredResponse() async throws {
+        let service = ControlledRAGService(blocked: ["First"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("First")
+        let firstWaiting = await waitUntil { await service.isWaiting("First") }
+        try #require(firstWaiting)
+        let first = try #require(model.activeConversation)
+        model.newConversation()
+
+        let selecting = Task { @MainActor in await model.selectConversation(first) }
+        let loading = await waitUntil { model.isLoadingConversation }
+        try #require(loading)
+        #expect(model.activeConversation?.id == first.id)
+        model.sendMessage("Should not send while loading")
+        #expect(!model.isStreaming)
+
+        await service.release("First")
+        await selecting.value
+        #expect(!model.isLoadingConversation)
+        #expect(model.chatMessages.map(\.content) == ["First", "Stopped."])
+
+        model.sendMessage("Follow-up")
+        let started = await waitUntil { await service.isStreaming("Follow-up") }
+        try #require(started)
+        let history = await service.history(for: "Follow-up")
+        #expect(history.map(\.content) == ["First", "Stopped."])
+        await service.yield("Follow-up answer", for: "Follow-up")
+        await service.finish("Follow-up")
+        let finished = await waitUntil { !model.isStreaming }
+        try #require(finished)
+        #expect(model.chatMessages.last?.content == "Follow-up answer")
     }
 
     @Test("A failed privacy reset still settles a cancelled chat stream")
