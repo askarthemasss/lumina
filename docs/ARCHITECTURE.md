@@ -172,7 +172,7 @@ IndexStore.saveFile (single transaction)
 - Optional sensitive-file filter: keys, certificates, `.env*`, password stores, `*password*`, `*credential*`, `*secret*`.
 - User glob/path exclusions are matched against the file name and relative path.
 - Files over the configured limit are skipped rather than truncated.
-- Eligible paths include only files passing the current rules. A complete scan retires previously indexed paths that disappeared or are excluded/unsupported/too large, except those admitted by another scanned selected root. Overlapping roots can transfer file ownership on reindex without deleting notes, pins or the file row. If a scan reports inaccessible entries, stale-file cleanup is skipped for that folder so a permission problem cannot erase a valid index. Removed rows cascade to file-linked notes; old conversation citations and standalone notes remain until reset. Unreferenced derived thumbnails are cleaned after index runs that remove files.
+- Eligible paths include only files passing the current rules. A complete scan retires previously indexed paths that disappeared or are excluded/unsupported/too large, except those admitted by another scanned selected root. Overlapping roots can transfer file ownership using a metadata-only update for unchanged files, preserving existing extracted passages, vectors, notes and pins even when models are unavailable. If a scan reports inaccessible entries, stale-file cleanup is skipped for that folder so a permission problem cannot erase a valid index. Removed rows cascade to file-linked notes; old conversation citations and standalone notes remain until reset. Unreferenced derived thumbnails are cleaned after index runs that remove files.
 
 ### Chunking
 
