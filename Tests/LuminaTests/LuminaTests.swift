@@ -1251,6 +1251,13 @@ private actor SuspendedEmbeddingService: IndexingEmbeddingServing {
     }
 }
 
+private struct SuccessfulEmbeddingService: IndexingEmbeddingServing {
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        texts.map { _ in [1, 0] }
+    }
+}
+
 private struct FailingEmbeddingService: IndexingEmbeddingServing {
     func hasModel(_ name: String) async throws -> Bool { true }
     func embed(texts: [String], model: String) async throws -> [[Float]] {
@@ -1276,18 +1283,22 @@ struct IndexingCancellationTests {
         try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
         let source = sourceDirectory.appendingPathComponent("Document.txt")
-        try "Replacement text for the synthetic fixture.".write(to: source, atomically: true, encoding: .utf8)
+        try "Existing vector-backed passage.".write(to: source, atomically: true, encoding: .utf8)
         let store = try IndexStore(databaseURL: directory.appendingPathComponent("index.sqlite"))
         let folder = try await store.addFolder(path: sourceDirectory.path, bookmark: nil)
-        let input = FileWriteInput(
-            folderID: folder.id, path: source.path, name: source.lastPathComponent,
-            kind: .text, fileSize: 10, modifiedAt: Date(), pageCount: nil, duration: nil,
-            thumbnailPath: nil, featurePrint: nil, embeddingModel: "embeddinggemma"
-        )
-        let id = try await store.saveFile(input, chunks: [
-            ChunkWriteInput(index: 0, text: "Existing vector-backed passage.",
-                            locator: ContentLocator(), embedding: [1, 0])
-        ])
+        // Seed with the same real scanner as the replacement run. Foundation
+        // can canonicalize temporary-directory paths differently from a
+        // manually constructed URL on macOS.
+        let seedEngine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails,
+                                        embeddingService: SuccessfulEmbeddingService())
+        let seeded = await seedEngine.run(folders: [folder], options: .default,
+                                          configuration: configuration, force: true)
+        #expect(seeded.processed == 1)
+        let originalFiles = try await store.libraryFiles()
+        let id = try #require(originalFiles.first?.id)
+        let before = try await store.stats()
+        #expect(before.embeddedChunkCount == 1)
+        try "Replacement text for the synthetic fixture.".write(to: source, atomically: true, encoding: .utf8)
         let service = SuspendedEmbeddingService()
         defer { Task { await service.release() } }
         let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails, embeddingService: service)
