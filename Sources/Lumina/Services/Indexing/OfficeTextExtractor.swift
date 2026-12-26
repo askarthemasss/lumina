@@ -61,9 +61,7 @@ enum OfficeTextExtractor {
         let type: NSAttributedString.DocumentType
         switch url.pathExtension.lowercased() {
         case "doc": type = .docFormat
-        case "docx": type = .officeOpenXML
         case "rtf": type = .rtf
-        case "odt": type = .openDocument
         default: type = .plain
         }
         do {
@@ -163,25 +161,12 @@ enum OfficeTextExtractor {
     private static func openDocumentSections(archive: ArchiveReader) throws -> [OfficeSection] {
         _ = try archive.list()
         let data = try archive.read(entry: "content.xml")
-        guard let raw = String(data: data, encoding: .utf8) else {
-            throw OfficeExtractionError.conversionFailed("The document text is not UTF-8.")
-        }
-        var snippets: [String] = []
-        let pattern = "(?is)<text:p[^>]*>(.*?)</text:p>"
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-            regex.enumerateMatches(in: raw, range: range) { match, _, _ in
-                guard let match, let contentRange = Range(match.range(at: 1), in: raw) else { return }
-                var piece = String(raw[contentRange])
-                piece = piece.replacingOccurrences(of: "(?s)<[^>]+>", with: " ", options: .regularExpression)
-                piece = decodeEntities(piece)
-                let cleaned = piece.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty { snippets.append(cleaned) }
-            }
-        }
-        let text = TextChunker.normalizedWhitespace(snippets.joined(separator: "\n"))
-        guard !text.isEmpty else { throw OfficeExtractionError.emptyDocument }
-        return [OfficeSection(text: text, page: nil)]
+        let text = try XMLTextCollector.collect(
+            data: data, captureElements: ["p", "h"], breakElements: ["p", "h"]
+        )
+        let cleaned = TextChunker.normalizedWhitespace(text)
+        guard !cleaned.isEmpty else { throw OfficeExtractionError.emptyDocument }
+        return [OfficeSection(text: cleaned, page: nil)]
     }
 
     // MARK: Zip helpers
@@ -287,17 +272,7 @@ enum OfficeTextExtractor {
             .replacingOccurrences(of: ".xml", with: "") ?? "") ?? 0
     }
 
-    private static func decodeEntities(_ text: String) -> String {
-        var output = text
-        let entities = [
-            "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
-            "&apos;": "'", "&#39;": "'", "&nbsp;": " "
-        ]
-        for (entity, replacement) in entities {
-            output = output.replacingOccurrences(of: entity, with: replacement)
-        }
-        return output
-    }
+
 }
 
 // Parse ordering from actual presentation relationships instead of ZIP names.
