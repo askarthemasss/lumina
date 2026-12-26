@@ -260,8 +260,9 @@ final class LocalInferenceClient: Sendable {
                         throw Self.httpError(status: http.statusCode, data: data, runtime: runtime)
                     }
 
+                    var completed = false
                     for try await line in bytes.lines {
-                        if Task.isCancelled { break }
+                        try Task.checkCancellation()
                         guard let data = line.data(using: .utf8), !data.isEmpty else { continue }
                         guard let update = try? JSONDecoder().decode(OllamaPullUpdate.self, from: data) else { continue }
                         if let error = update.error {
@@ -276,8 +277,13 @@ final class LocalInferenceClient: Sendable {
                             phase: status.lowercased() == "success" ? .complete : .pulling
                         ))
                         if status.lowercased() == "success" {
+                            completed = true
                             break
                         }
+                    }
+                    try Task.checkCancellation()
+                    guard completed else {
+                        throw InferenceError.invalidResponse("Model download ended before the server confirmed success.")
                     }
                     continuation.yield(PullProgress(
                         model: name,
@@ -288,7 +294,7 @@ final class LocalInferenceClient: Sendable {
                     ))
                     continuation.finish()
                 } catch is CancellationError {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -362,10 +368,11 @@ final class LocalInferenceClient: Sendable {
                         throw Self.httpError(status: http.statusCode, data: data, runtime: runtime)
                     }
 
+                    var completed = false
                     switch runtime {
                     case .ollama:
                         for try await line in bytes.lines {
-                            if Task.isCancelled { break }
+                            try Task.checkCancellation()
                             guard let data = line.data(using: .utf8), !data.isEmpty else { continue }
                             guard let chunk = try? JSONDecoder().decode(OllamaChatChunk.self, from: data) else { continue }
                             if let error = chunk.error {
@@ -374,14 +381,20 @@ final class LocalInferenceClient: Sendable {
                             if let content = chunk.message?.content, !content.isEmpty {
                                 continuation.yield(content)
                             }
-                            if chunk.done == true { break }
+                            if chunk.done == true {
+                                completed = true
+                                break
+                            }
                         }
                     case .openAICompatible:
                         for try await line in bytes.lines {
-                            if Task.isCancelled { break }
+                            try Task.checkCancellation()
                             guard line.hasPrefix("data:") else { continue }
                             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                            if payload == "[DONE]" { break }
+                            if payload == "[DONE]" {
+                                completed = true
+                                break
+                            }
                             guard let data = payload.data(using: .utf8), !data.isEmpty else { continue }
                             guard let chunk = try? JSONDecoder().decode(OpenAIChatChunk.self, from: data) else { continue }
                             if let error = chunk.error?.message {
@@ -390,11 +403,19 @@ final class LocalInferenceClient: Sendable {
                             if let content = chunk.choices?.first?.delta?.content, !content.isEmpty {
                                 continuation.yield(content)
                             }
+                            if let reason = chunk.choices?.first?.finishReason, !reason.isEmpty {
+                                completed = true
+                                break
+                            }
                         }
+                    }
+                    try Task.checkCancellation()
+                    guard completed else {
+                        throw InferenceError.invalidResponse("The model stream ended before a completion marker.")
                     }
                     continuation.finish()
                 } catch is CancellationError {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -605,6 +626,12 @@ private struct OpenAIChatChunk: Decodable {
             let content: String?
         }
         let delta: Delta?
+        let finishReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case delta
+            case finishReason = "finish_reason"
+        }
     }
     struct APIError: Decodable {
         let message: String?
