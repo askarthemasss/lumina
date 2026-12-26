@@ -416,8 +416,14 @@ private final class XMLTextCollector: NSObject, XMLParserDelegate {
         // OpenDocument stores repeated spaces as explicit text:s elements.
         if captureDepth != nil, elementName == "s",
            namespaceURI == "urn:oasis:names:tc:opendocument:xmlns:text:1.0" {
-            // Whitespace is normalized by the caller; one space suffices.
-            append(" ", parser: parser)
+            let rawCount = attributeDict.first(where: { $0.key == "c" || $0.key.hasSuffix(":c") })?.value
+            let count = rawCount.flatMap(Int.init) ?? 1
+            guard count > 0, count <= maximumBytes - emittedBytes else {
+                exceededLimit = true
+                parser.abortParsing()
+                return
+            }
+            append(String(repeating: " ", count: count), parser: parser)
         }
     }
 
