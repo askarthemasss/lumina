@@ -119,6 +119,7 @@ struct ContentExtractor: Sendable {
             let sections = try OfficeTextExtractor.sections(url: candidate.url)
             var chunks: [ChunkDraft] = []
             for section in sections {
+                try Task.checkCancellation()
                 let drafts = section.page == nil
                     ? TextChunker.lineChunks(section.text)
                     : TextChunker.characterChunks(section.text).map {
@@ -128,7 +129,10 @@ struct ContentExtractor: Sendable {
             }
             let pageCount = sections.compactMap(\.page).max()
             return ExtractionResult(chunks: chunks, pageCount: pageCount)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             throw ExtractionError.unreadable(error.localizedDescription)
         }
     }
