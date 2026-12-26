@@ -31,6 +31,7 @@ struct ExistingFileSnapshot: Sendable {
     let embeddedChunks: Int
     let embeddingModel: String?
     let status: String
+    let folderID: Int64?
 }
 
 struct ExistingFileRef: Sendable {
@@ -290,7 +291,7 @@ actor IndexStore {
 
     func existingSnapshots() throws -> [String: ExistingFileSnapshot] {
         let statement = try db.prepare("""
-            SELECT path, id, modified_at, size, chunk_count, embedded_chunks, embedding_model, status
+            SELECT path, id, modified_at, size, chunk_count, embedded_chunks, embedding_model, status, folder_id
             FROM files
             """)
         var results: [String: ExistingFileSnapshot] = [:]
@@ -303,7 +304,8 @@ actor IndexStore {
                 chunkCount: statement.int(4),
                 embeddedChunks: statement.int(5),
                 embeddingModel: statement.string(6),
-                status: statement.string(7) ?? "indexed"
+                status: statement.string(7) ?? "indexed",
+                folderID: statement.isNull(8) ? nil : statement.int64(8)
             )
         }
         return results
