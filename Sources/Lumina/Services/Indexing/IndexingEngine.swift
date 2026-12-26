@@ -17,15 +17,27 @@ struct IndexingSummary: Sendable {
     }
 }
 
+/// A narrow embedding seam allows deterministic cancellation regressions without
+/// a live model. Media captioning still uses the regular loopback-only client.
+protocol IndexingEmbeddingServing: Sendable {
+    func hasModel(_ name: String) async throws -> Bool
+    func embed(texts: [String], model: String) async throws -> [[Float]]
+}
+
+extension LocalInferenceClient: IndexingEmbeddingServing {}
+
 actor IndexingEngine {
     private let store: IndexStore
     private let thumbnailsDirectory: URL
+    private let embeddingService: (any IndexingEmbeddingServing)?
     private var progress = IndexingProgress()
     private var isRunning = false
 
-    init(store: IndexStore, thumbnailsDirectory: URL) {
+    init(store: IndexStore, thumbnailsDirectory: URL,
+         embeddingService: (any IndexingEmbeddingServing)? = nil) {
         self.store = store
         self.thumbnailsDirectory = thumbnailsDirectory
+        self.embeddingService = embeddingService
     }
 
     func snapshot() -> IndexingProgress {
@@ -55,19 +67,14 @@ actor IndexingEngine {
         )
 
         let client = try? LocalInferenceClient(configuration: configuration)
+        let embeddingClient: (any IndexingEmbeddingServing)?
+        if let embeddingService {
+            embeddingClient = embeddingService
+        } else {
+            embeddingClient = client
+        }
         let embeddingName = LocalInferenceClient.canonicalModelName(configuration.embeddingModel)
         var embeddingsAvailable = false
-
-        if let client, !embeddingName.isEmpty {
-            do {
-                embeddingsAvailable = try await client.hasModel(configuration.embeddingModel)
-                if !embeddingsAvailable {
-                    summary.warnings.append("The embedding model “\(configuration.embeddingModel)” isn't installed. Files will be keyword-indexed, and embeddings will fill in after the model is available.")
-                }
-            } catch {
-                summary.warnings.append("Semantic indexing is unavailable: \(error.localizedDescription)")
-            }
-        }
 
         let rules = ExclusionRules(
             userPatterns: options.excludedPatterns,
@@ -87,6 +94,19 @@ actor IndexingEngine {
         var cleanupFolders: [IndexedFolder] = []
 
         do {
+            try Task.checkCancellation()
+            if let embeddingClient, !embeddingName.isEmpty {
+                do {
+                    embeddingsAvailable = try await embeddingClient.hasModel(configuration.embeddingModel)
+                    try Task.checkCancellation()
+                    if !embeddingsAvailable {
+                        summary.warnings.append("The embedding model “\(configuration.embeddingModel)” isn't installed. Files will be keyword-indexed, and embeddings will fill in after the model is available.")
+                    }
+                } catch {
+                    if Self.isCancellation(error) { throw CancellationError() }
+                    summary.warnings.append("Semantic indexing is unavailable: \(error.localizedDescription)")
+                }
+            }
             for folder in enabledFolders {
                 try Task.checkCancellation()
                 progress.currentFile = folder.name
@@ -103,9 +123,8 @@ actor IndexingEngine {
                         maxFileSizeBytes: options.maxFileSizeBytes,
                         includeCode: options.indexCode
                     )
-                } catch is CancellationError {
-                    throw CancellationError()
                 } catch {
+                    if Self.isCancellation(error) { throw CancellationError() }
                     summary.warnings.append("Couldn't scan “\(folder.name)”: \(error.localizedDescription)")
                     continue
                 }
@@ -125,9 +144,11 @@ actor IndexingEngine {
             // cleanup when a scan was incomplete so a permission problem can
             // never erase a valid index.
             for folder in cleanupFolders {
+                try Task.checkCancellation()
                 guard let seen = folderSeenPaths[folder.id] else { continue }
                 let existing = try await store.fileIDsAndPaths(folderID: folder.id)
                 let stale = existing.filter { !seen.contains($0.path) }
+                try Task.checkCancellation()
                 if !stale.isEmpty {
                     try await store.deleteFiles(ids: stale.map(\.id))
                     summary.removed += stale.count
@@ -174,7 +195,7 @@ actor IndexingEngine {
                     summary.warnings.append(contentsOf: extraction.warnings)
 
                     var vectors: [[Float]] = []
-                    if embeddingsAvailable, !extraction.chunks.isEmpty, let client {
+                    if embeddingsAvailable, !extraction.chunks.isEmpty, let embeddingClient {
                         progress.phase = .embedding
                         let batchSize = 16
                         var index = 0
@@ -184,10 +205,11 @@ actor IndexingEngine {
                             let drafts = extraction.chunks[index..<upper]
                             let inputs = drafts.map { embeddingText(for: candidate, chunk: $0) }
                             do {
-                                let batchVectors = try await client.embed(
+                                let batchVectors = try await embeddingClient.embed(
                                     texts: inputs,
                                     model: configuration.embeddingModel
                                 )
+                                try Task.checkCancellation()
                                 guard batchVectors.count == inputs.count else {
                                     throw InferenceError.invalidResponse(
                                         "Expected \(inputs.count) embeddings, received \(batchVectors.count)."
@@ -195,6 +217,7 @@ actor IndexingEngine {
                                 }
                                 vectors.append(contentsOf: batchVectors.map(VectorMath.normalized))
                             } catch {
+                                if Self.isCancellation(error) { throw CancellationError() }
                                 embeddingsAvailable = false
                                 summary.warnings.append("Embedding paused at “\(candidate.name)”: \(error.localizedDescription)")
                                 break
@@ -230,14 +253,14 @@ actor IndexingEngine {
                         featurePrint: extraction.featurePrint,
                         embeddingModel: vectors.isEmpty ? nil : embeddingName
                     )
+                    try Task.checkCancellation()
                     _ = try await store.saveFile(write, chunks: chunkInputs)
                     summary.processed += 1
                     summary.chunksCreated += max(1, chunkInputs.count)
                     progress.chunksCreated += max(1, chunkInputs.count)
                     progress.bytesProcessed += candidate.fileSize
-                } catch is CancellationError {
-                    throw CancellationError()
                 } catch {
+                    if Self.isCancellation(error) { throw CancellationError() }
                     summary.failed += 1
                     try? await store.recordFileError(
                         path: candidate.path.path,
@@ -255,6 +278,7 @@ actor IndexingEngine {
                 updateEstimate(startedAt: runStart)
             }
 
+            try Task.checkCancellation()
             progress.currentFile = ""
             progress.phase = .idle
             progress.finishedAt = Date()
@@ -276,6 +300,10 @@ actor IndexingEngine {
             summary.warnings.append(error.localizedDescription)
             return summary
         }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     private func isUpToDate(

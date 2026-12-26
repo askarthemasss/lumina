@@ -310,6 +310,7 @@ actor IndexStore {
     }
 
     func saveFile(_ input: FileWriteInput, chunks: [ChunkWriteInput]) throws -> Int64 {
+        try Task.checkCancellation()
         let now = Date().timeIntervalSince1970
         let validChunks = chunks.filter {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -320,6 +321,7 @@ actor IndexStore {
         let model = embeddedCount > 0 ? input.embeddingModel : nil
 
         return try db.transaction {
+            try Task.checkCancellation()
             let existing = try db.prepare("SELECT id FROM files WHERE path = ?")
             existing.bind(1, input.path)
             let existingID: Int64? = try existing.step() ? existing.int64(0) : nil
@@ -376,6 +378,7 @@ actor IndexStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)
             for chunk in validChunks {
+                try Task.checkCancellation()
                 chunkInsert.reset()
                 chunkInsert.bind(1, fileID)
                 chunkInsert.bind(2, chunk.index)
@@ -409,6 +412,7 @@ actor IndexStore {
                 try countUpdate.step()
             }
 
+            try Task.checkCancellation()
             return fileID
         }
     }
@@ -471,6 +475,7 @@ actor IndexStore {
             let chunkDelete = try db.prepare("DELETE FROM chunks WHERE file_id = ?")
             let fileDelete = try db.prepare("DELETE FROM files WHERE id = ?")
             for id in ids {
+                try Task.checkCancellation()
                 chunkDelete.reset()
                 chunkDelete.bind(1, id)
                 try chunkDelete.step()
@@ -478,6 +483,7 @@ actor IndexStore {
                 fileDelete.bind(1, id)
                 try fileDelete.step()
             }
+            try Task.checkCancellation()
         }
     }
 
@@ -610,8 +616,13 @@ actor IndexStore {
         return paths
     }
 
+    /// Clears derived local content, including conversations and their
+    /// saved citations, while preserving folder selections and preferences.
     func resetIndex() throws {
         try db.transaction {
+            try db.execute("DELETE FROM messages;")
+            try db.execute("DELETE FROM conversations;")
+            try db.execute("DELETE FROM notes;")
             try db.execute("DELETE FROM chunks;")
             try db.execute("DELETE FROM files;")
         }

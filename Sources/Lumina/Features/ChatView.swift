@@ -467,12 +467,13 @@ struct ChatView: View {
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !model.isStreaming
+            && !model.isLoadingConversation
             && model.isFullyConfigured
     }
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !model.isStreaming else { return }
+        guard canSend else { return }
         draft = ""
         model.sendMessage(text)
     }

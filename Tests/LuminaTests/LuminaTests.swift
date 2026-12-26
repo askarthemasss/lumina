@@ -332,6 +332,13 @@ struct SearchQueryTests {
         )
     }
 
+    @Test("Exact phrase queries preserve repeated tokens")
+    func exactPhrasePreservesRepeats() {
+        #expect(IndexStore.ftsQuery(from: "very very good", exactPhrase: true) == "\"very very good\"")
+        #expect(IndexStore.ftsQuery(from: "the, the fog", exactPhrase: true) == "\"the the fog\"")
+        #expect(IndexStore.ftsQuery(from: "very very good", exactPhrase: false) == "\"good\"")
+    }
+
     @Test("Embedded quotes are stripped")
     func ftsQueryEscapesEmbeddedQuotes() {
         #expect(
@@ -709,6 +716,21 @@ final class IndexStoreTests {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    @Test("Exact phrase FTS excludes a file with only one occurrence of a repeated word")
+    func repeatedWordPhraseSearch() async throws {
+        let folder = try await store.addFolder(path: directory.path, bookmark: nil)
+        let match = try await saveFile(
+            folderID: folder.id, name: "Repeated.txt", kind: .text, text: "This is very very good."
+        )
+        _ = try await saveFile(
+            folderID: folder.id, name: "Ordinary.txt", kind: .text, text: "This is very good."
+        )
+        var filters = SearchFilters()
+        filters.exactPhrase = true
+        let hits = try await store.keywordSearch(query: "very very good", filters: filters)
+        #expect(hits.map { $0.file.id } == [match])
+    }
+
     @Test("Keyword, semantic, filename, and filtered search work together")
     func keywordSemanticAndFilenameSearch() async throws {
         let folder = try await store.addFolder(
@@ -858,26 +880,61 @@ final class IndexStoreTests {
         #expect(timeline.contains { $0.kind == .conversation })
     }
 
-    @Test("Resetting the index keeps the selected folders")
+    @Test("Resetting the index clears derived content and keeps selected folders and originals")
     func resetIndexKeepsFolders() async throws {
         let folder = try await store.addFolder(
             path: directory.appendingPathComponent("Keep").path,
             bookmark: nil
         )
-        _ = try await saveFile(
+        let original = directory.appendingPathComponent("Disposable.txt")
+        let originalText = "Temporary searchable content."
+        try originalText.write(to: original, atomically: true, encoding: .utf8)
+        let fileID = try await saveFile(
             folderID: folder.id,
             name: "Disposable.txt",
             kind: .text,
-            text: "Temporary searchable content."
+            text: originalText,
+            embedding: [1, 0],
+            model: "test-embedding"
         )
+        _ = try await store.togglePin(fileID: fileID)
+        _ = try await store.addNote(fileID: fileID, text: "Linked note")
+        _ = try await store.addNote(fileID: nil, text: "Standalone note")
+        let conversation = try await store.createConversation(mode: .answer)
+        let citation = Citation(
+            chunkID: 1, fileID: fileID, fileName: "Disposable.txt",
+            filePath: original.path, kind: .text, locator: ContentLocator(),
+            quote: originalText, relevance: 1
+        )
+        _ = try await store.appendMessage(
+            conversationID: conversation.id,
+            role: .assistant,
+            content: "Synthetic response [1]",
+            citations: [citation]
+        )
+        let before = try await store.messages(conversationID: conversation.id)
+        #expect(before.first?.citations.count == 1)
 
         try await store.resetIndex()
         let stats = try await store.stats()
         #expect(stats.fileCount == 0)
         #expect(stats.chunkCount == 0)
+        #expect(stats.embeddedChunkCount == 0)
+        let notes = try await store.notes()
+        let conversations = try await store.conversations()
+        let messages = try await store.messages(conversationID: conversation.id)
+        let pinned = try await store.pinnedFiles()
+        let hits = try await store.keywordSearch(query: "searchable", filters: SearchFilters())
+        #expect(notes.isEmpty)
+        #expect(conversations.isEmpty)
+        #expect(messages.isEmpty)
+        #expect(pinned.isEmpty)
+        #expect(hits.isEmpty)
         let folders = try await store.folders()
         #expect(folders.count == 1)
         #expect(folders.first?.id == folder.id)
+        let preserved = try String(contentsOf: original, encoding: .utf8)
+        #expect(preserved == originalText)
     }
 
     @Test("Erasing all content clears files, folders, notes, and conversations")
@@ -942,5 +999,397 @@ final class IndexStoreTests {
                 embedding: embedding.map(VectorMath.normalized)
             )
         ])
+    }
+}
+
+// MARK: - Chat request ownership
+
+/// Intentionally suspends selected preparation calls even after cancellation,
+/// exposing late-completion races without a real model server.
+private actor ControlledRAGService: RAGServing {
+    private let blocked: Set<String>
+    private var waiting: [String: CheckedContinuation<Void, Never>] = [:]
+    private var continuations: [String: AsyncThrowingStream<String, Error>.Continuation] = [:]
+    private var histories: [String: [ChatMessage]] = [:]
+
+    init(blocked: Set<String>) { self.blocked = blocked }
+
+    func prepare(question: String, mode: ChatMode, history: [ChatMessage],
+                 configuration: InferenceConfiguration) async -> RAGRequest {
+        histories[question] = history
+        if blocked.contains(question) {
+            await withCheckedContinuation { continuation in
+                waiting[question] = continuation
+            }
+        }
+        let file = IndexedFile(
+            id: 1, folderID: nil, path: "/synthetic/test.txt", name: "test.txt",
+            kind: .text, fileSize: 10, modifiedAt: Date(), indexedAt: Date(),
+            pageCount: nil, duration: nil, thumbnailPath: nil, chunkCount: 1,
+            isPinned: false, hasEmbeddings: false, errorMessage: nil
+        )
+        let hit = SearchHit(
+            id: 1, file: file, snippet: "Sample", fullText: "Sample",
+            locator: ContentLocator(), semanticScore: nil, keywordScore: nil,
+            score: 1, matchCount: 1, isExactNameMatch: false
+        )
+        return RAGRequest(
+            sources: [hit], citations: [hit.citation],
+            messages: [ChatPromptMessage(role: .user, content: question)], warning: nil
+        )
+    }
+
+    func stream(_ request: RAGRequest,
+                configuration: InferenceConfiguration) async throws -> AsyncThrowingStream<String, Error> {
+        let key = request.messages.last?.content ?? ""
+        let pair = AsyncThrowingStream<String, Error>.makeStream()
+        continuations[key] = pair.continuation
+        return pair.stream
+    }
+
+    func history(for question: String) -> [ChatMessage] { histories[question] ?? [] }
+    func isWaiting(_ question: String) -> Bool { waiting[question] != nil }
+    func isStreaming(_ question: String) -> Bool { continuations[question] != nil }
+    func release(_ question: String) { waiting.removeValue(forKey: question)?.resume() }
+    func yield(_ token: String, for question: String) { continuations[question]?.yield(token) }
+    func finish(_ question: String) { continuations.removeValue(forKey: question)?.finish() }
+
+    func releaseAll() {
+        for continuation in waiting.values { continuation.resume() }
+        waiting.removeAll()
+        for continuation in continuations.values { continuation.finish() }
+        continuations.removeAll()
+    }
+}
+
+@MainActor
+@Suite("Chat request ownership")
+struct ChatOwnershipTests {
+    private func waitUntil(_ predicate: @MainActor () async -> Bool) async -> Bool {
+        for _ in 0..<300 {
+            if await predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    private func makeModel(service: ControlledRAGService) throws -> (AppModel, URL, UserDefaults, String) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaChatTests-\(UUID().uuidString)", isDirectory: true)
+        let suite = "LuminaChatTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let model = try AppModel(supportDirectory: directory, defaults: defaults, ragService: service)
+        return (model, directory, defaults, suite)
+    }
+
+    @Test("New conversation isolates late cancellation from the replacement stream")
+    func newConversationIsolatesCancelledRequest() async throws {
+        let service = ControlledRAGService(blocked: ["First"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("First")
+        let firstWaiting = await waitUntil { await service.isWaiting("First") }
+        try #require(firstWaiting)
+        let first = try #require(model.activeConversation)
+
+        model.newConversation()
+        model.sendMessage("Second")
+        let secondStarted = await waitUntil { await service.isStreaming("Second") }
+        try #require(secondStarted)
+        let second = try #require(model.activeConversation)
+        await service.yield("Second partial", for: "Second")
+        let partialShown = await waitUntil { model.streamingText == "Second partial" }
+        try #require(partialShown)
+
+        await service.release("First")
+        let firstStopped = await waitUntil {
+            model.conversations.first(where: { $0.id == first.id })?.messageCount == 2
+        }
+        try #require(firstStopped)
+        #expect(model.activeConversation?.id == second.id)
+        #expect(model.isStreaming)
+        #expect(model.streamingText == "Second partial")
+        #expect(model.chatMessages.allSatisfy { $0.conversationID == second.id })
+
+        await service.yield(" answer", for: "Second")
+        await service.finish("Second")
+        let secondFinished = await waitUntil { !model.isStreaming }
+        try #require(secondFinished)
+        #expect(model.chatMessages.last?.content == "Second partial answer")
+        await model.selectConversation(first)
+        #expect(model.chatMessages.map(\.content) == ["First", "Stopped."])
+    }
+
+    @Test("Selecting another conversation isolates cancelled preparation and new sends")
+    func selectingConversationIsolatesCancelledRequest() async throws {
+        let service = ControlledRAGService(blocked: ["Delayed"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Seed")
+        let seedStarted = await waitUntil { await service.isStreaming("Seed") }
+        try #require(seedStarted)
+        await service.yield("Seed response", for: "Seed")
+        await service.finish("Seed")
+        let seedFinished = await waitUntil { !model.isStreaming }
+        try #require(seedFinished)
+        let seed = try #require(model.activeConversation)
+
+        model.newConversation()
+        model.sendMessage("Delayed")
+        let delayedWaiting = await waitUntil { await service.isWaiting("Delayed") }
+        try #require(delayedWaiting)
+        let delayed = try #require(model.activeConversation)
+        await model.selectConversation(seed)
+        model.sendMessage("Continuation")
+        let continuationStarted = await waitUntil { await service.isStreaming("Continuation") }
+        try #require(continuationStarted)
+        await service.yield("New response", for: "Continuation")
+        let newResponseShown = await waitUntil { model.streamingText == "New response" }
+        try #require(newResponseShown)
+
+        await service.release("Delayed")
+        let delayedStopped = await waitUntil {
+            model.conversations.first(where: { $0.id == delayed.id })?.messageCount == 2
+        }
+        try #require(delayedStopped)
+        #expect(model.isStreaming)
+        #expect(model.streamingText == "New response")
+        #expect(model.chatMessages.allSatisfy { $0.conversationID == seed.id })
+        await service.finish("Continuation")
+        let continuationFinished = await waitUntil { !model.isStreaming }
+        try #require(continuationFinished)
+        #expect(model.chatMessages.last?.content == "New response")
+        await model.selectConversation(delayed)
+        #expect(model.chatMessages.map(\.content) == ["Delayed", "Stopped."])
+    }
+
+    @Test("Reopening a conversation waits for its retired response before follow-up")
+    func reselectWaitsForRetiredResponse() async throws {
+        let service = ControlledRAGService(blocked: ["First"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("First")
+        let firstWaiting = await waitUntil { await service.isWaiting("First") }
+        try #require(firstWaiting)
+        let first = try #require(model.activeConversation)
+        model.newConversation()
+
+        let selecting = Task { @MainActor in await model.selectConversation(first) }
+        let loading = await waitUntil { model.isLoadingConversation }
+        try #require(loading)
+        #expect(model.activeConversation?.id == first.id)
+        model.sendMessage("Should not send while loading")
+        #expect(!model.isStreaming)
+
+        await service.release("First")
+        await selecting.value
+        #expect(!model.isLoadingConversation)
+        #expect(model.chatMessages.map(\.content) == ["First", "Stopped."])
+
+        model.sendMessage("Follow-up")
+        let started = await waitUntil { await service.isStreaming("Follow-up") }
+        try #require(started)
+        let history = await service.history(for: "Follow-up")
+        #expect(history.map(\.content) == ["First", "Stopped."])
+        await service.yield("Follow-up answer", for: "Follow-up")
+        await service.finish("Follow-up")
+        let finished = await waitUntil { !model.isStreaming }
+        try #require(finished)
+        #expect(model.chatMessages.last?.content == "Follow-up answer")
+    }
+
+    @Test("A failed privacy reset still settles a cancelled chat stream")
+    func failedResetDoesNotLeaveChatBusy() async throws {
+        let service = ControlledRAGService(blocked: [])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Reset failure")
+        let started = await waitUntil { await service.isStreaming("Reset failure") }
+        try #require(started)
+        await service.yield("Partial", for: "Reset failure")
+        let partialShown = await waitUntil { model.streamingText == "Partial" }
+        try #require(partialShown)
+
+        // Force a transactional reset failure only in this disposable fixture.
+        let db = try SQLiteDatabase(url: directory.appendingPathComponent("lumina.sqlite"))
+        try db.execute("""
+            CREATE TRIGGER reject_test_reset BEFORE DELETE ON messages
+            BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END;
+            """)
+        await model.resetIndex()
+        #expect(model.errorBanner != nil)
+        #expect(!model.isStreaming)
+        #expect(!model.isLoadingConversation)
+        #expect(model.streamingText.isEmpty)
+        #expect(model.chatMessages.last?.content.contains("Stopped.") == true)
+        #expect(try db.scalarInt("SELECT COUNT(*) FROM conversations") == 1)
+    }
+
+    @Test("Privacy reset drains retired and current chat writers")
+    func resetDrainsChatWriters() async throws {
+        let service = ControlledRAGService(blocked: ["Retired", "Current"])
+        let (model, directory, defaults, suite) = try makeModel(service: service)
+        defer {
+            Task { await service.releaseAll() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        model.sendMessage("Retired")
+        let retiredWaiting = await waitUntil { await service.isWaiting("Retired") }
+        try #require(retiredWaiting)
+        model.newConversation()
+        model.sendMessage("Current")
+        let currentWaiting = await waitUntil { await service.isWaiting("Current") }
+        try #require(currentWaiting)
+        let reset = Task { @MainActor in await model.resetIndex() }
+        await Task.yield()
+        await service.release("Retired")
+        await service.release("Current")
+        await reset.value
+        #expect(model.conversations.isEmpty)
+        #expect(model.chatMessages.isEmpty)
+        #expect(model.chatSources.isEmpty)
+        #expect(model.activeConversation == nil)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("lumina.sqlite"))
+        let conversations = try await store.conversations()
+        #expect(conversations.isEmpty)
+    }
+}
+
+// MARK: - Indexing cancellation
+
+private actor SuspendedEmbeddingService: IndexingEmbeddingServing {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        if !released {
+            await withCheckedContinuation { continuation in waiter = continuation }
+        }
+        throw URLError(.cancelled)
+    }
+    func isWaiting() -> Bool { waiter != nil }
+    func release() {
+        released = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+private struct SuccessfulEmbeddingService: IndexingEmbeddingServing {
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        texts.map { _ in [1, 0] }
+    }
+}
+
+private struct FailingEmbeddingService: IndexingEmbeddingServing {
+    func hasModel(_ name: String) async throws -> Bool { true }
+    func embed(texts: [String], model: String) async throws -> [[Float]] {
+        throw InferenceError.invalidResponse("Synthetic model failure")
+    }
+}
+
+@Suite("Indexing cancellation")
+struct IndexingCancellationTests {
+    private let configuration = InferenceConfiguration(
+        runtime: .ollama, endpoint: "invalid-test-endpoint",
+        embeddingModel: "embeddinggemma", chatModel: "unused"
+    )
+
+    @Test("Cancellation in final file does not replace existing content or vectors")
+    func cancellationPreservesExistingFile() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaCancelTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceDirectory = directory.appendingPathComponent("Sources", isDirectory: true)
+        let thumbnails = directory.appendingPathComponent("Thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
+        let source = sourceDirectory.appendingPathComponent("Document.txt")
+        try "Existing vector-backed passage.".write(to: source, atomically: true, encoding: .utf8)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("index.sqlite"))
+        let folder = try await store.addFolder(path: sourceDirectory.path, bookmark: nil)
+        // Seed with the same real scanner as the replacement run. Foundation
+        // can canonicalize temporary-directory paths differently from a
+        // manually constructed URL on macOS.
+        let seedEngine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails,
+                                        embeddingService: SuccessfulEmbeddingService())
+        let seeded = await seedEngine.run(folders: [folder], options: .default,
+                                          configuration: configuration, force: true)
+        #expect(seeded.processed == 1)
+        let originalFiles = try await store.libraryFiles()
+        let id = try #require(originalFiles.first?.id)
+        let before = try await store.stats()
+        #expect(before.embeddedChunkCount == 1)
+        try "Replacement text for the synthetic fixture.".write(to: source, atomically: true, encoding: .utf8)
+        let service = SuspendedEmbeddingService()
+        defer { Task { await service.release() } }
+        let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails, embeddingService: service)
+        let task = Task {
+            await engine.run(folders: [folder], options: .default, configuration: configuration, force: true)
+        }
+        var waiting = false
+        for _ in 0..<300 {
+            if await service.isWaiting() { waiting = true; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        task.cancel()
+        await service.release()
+        let summary = await task.value
+        try #require(waiting)
+        #expect(summary.cancelled)
+        #expect(summary.processed == 0)
+        let progress = await engine.snapshot()
+        #expect(progress.phase == .cancelled)
+        let chunks = try await store.chunks(forFileID: id)
+        #expect(chunks.map(\.text) == ["Existing vector-backed passage."])
+        let stats = try await store.stats()
+        #expect(stats.embeddedChunkCount == 1)
+    }
+
+    @Test("Model failure still saves keyword-indexed text")
+    func embeddingOutageFallsBackToKeywordIndex() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaOutageTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceDirectory = directory.appendingPathComponent("Sources", isDirectory: true)
+        let thumbnails = directory.appendingPathComponent("Thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: true)
+        try "Fallback searchable text.".write(to: sourceDirectory.appendingPathComponent("Notes.txt"),
+                                             atomically: true, encoding: .utf8)
+        let store = try IndexStore(databaseURL: directory.appendingPathComponent("index.sqlite"))
+        let folder = try await store.addFolder(path: sourceDirectory.path, bookmark: nil)
+        let engine = IndexingEngine(store: store, thumbnailsDirectory: thumbnails,
+                                    embeddingService: FailingEmbeddingService())
+        let summary = await engine.run(folders: [folder], options: .default,
+                                       configuration: configuration, force: true)
+        #expect(!summary.cancelled)
+        #expect(summary.processed == 1)
+        #expect(!summary.warnings.isEmpty)
+        let hits = try await store.keywordSearch(query: "searchable", filters: SearchFilters())
+        #expect(hits.count == 1)
+        let stats = try await store.stats()
+        #expect(stats.embeddedChunkCount == 0)
     }
 }

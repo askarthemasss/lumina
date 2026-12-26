@@ -86,7 +86,7 @@ Lumina is a single-window app that must also be reopenable from a menu-bar-style
 - Enables WAL, foreign keys, and a busy timeout.
 - Provides prepared statements with typed bind/read helpers (`bind`, `int`, `int64`, `double`, `string`, `data`, `bool`, `isNull`).
 - Executes write batches inside `BEGIN IMMEDIATE` / `COMMIT` transactions.
-- Closes the handle on deinit and checkpoints WAL on demand.
+- Closes the handle on deinit; SQLite manages WAL checkpointing.
 
 All database access flows through the `IndexStore` actor, so the wrapper itself does not need locking beyond SQLite's own full-mutex mode.
 
@@ -186,7 +186,7 @@ Each chunk becomes a `ChunkDraft` with a `ContentLocator` (page, line, time rang
 
 ### Failure policy
 
-Per-file extraction or embedding failures do not stop the run. `IndexingEngine` records warnings, marks the file row (when appropriate), and continues. Cancellation is checked between files, before/after embeddings, and inside long loops. A cancelled run commits files already completed and leaves the rest untouched; `AppModel` clears the running state when the task ends.
+Per-file extraction or genuine embedding failures do not stop the run. `IndexingEngine` records warnings, marks the file row (when appropriate), and continues. Cancellation is propagated separately from model failure, checked before/after model requests, before cleanup/persistence and within write transactions. A cancelled run keeps completed files and does not replace an unfinished file with partial vectors; `AppModel` clears the running state when the task ends.
 
 ---
 
@@ -244,14 +244,14 @@ The output is `SearchOutcome` with hits, a `semanticUsed` flag, warnings, and ti
 `RAGService` is an actor with a `SearchService` and an `IndexStore`.
 
 1. **Query construction.** If the new question is under 120 characters and there is prior user history, the previous user message is prepended to the retrieval query so follow-ups like “what about the second one?” still retrieve relevant passages.
-2. **Retrieval.** Top 8 hits (10 for Compare). No filters are applied; chat searches the whole enabled index.
+2. **Retrieval.** Top 8 hits (10 for Compare). No filters are applied; chat searches all previously indexed files, including retained content from paused folders. Pausing only prevents future scans of that folder; it is not a data exclusion or deletion action.
 3. **Context assembly.** Each source becomes `[n] file name — page/line/time` followed by the full passage. Blocks are added until a 9,000-character cap, always allowing the first block.
 4. **Prompt.** A system prompt restricts the model to the sources, requires bracketed citations, forbids invented facts/citations, treats source text as data rather than instructions, and applies the mode instruction (`answer`, `summarize`, `extract`, `compare`).
 5. **History.** Last six messages (user/assistant, non-error) are included with 1,200-character truncation.
 6. **Generation.** `LocalInferenceClient.streamChat` returns an `AsyncThrowingStream<String>`; Ollama streams NDJSON lines, OpenAI-compatible servers stream SSE.
 7. **Persistence.** The completed or stopped answer is stored in `messages` with its citations JSON. Citations are first-class `Citation` values with file ID, name, path, kind, locator, quote, and relevance.
 
-`AppModel.sendMessage` owns exactly one chat `Task`. `isStreaming` is set before the task starts, streaming text is displayed inline, and cancellation paths persist a partial answer marked “(Stopped.)” or a plain “Stopped.” message. `CancellationError` and `URLError.cancelled` are treated the same. This avoids orphan tasks and duplicated assistant messages.
+`AppModel.sendMessage` gives each chat task a request ID and snapshots its conversation, history, mode and inference configuration. Only the active request may change the visible stream, messages or completion state. Switching/new conversations cancels and detaches the previous request; all retiring requests remain tracked until completion, and their partial answers are persisted only in their original conversation. Reselecting a conversation drains its retired requests before reloading history; unrelated requests do not block the selection. `CancellationError` and `URLError.cancelled` persist an isolated partial answer marked “(Stopped.)” or a plain “Stopped.” message. Privacy reset drains every current and retiring chat task and the index task before deleting derived data.
 
 If retrieval returns nothing, Lumina does not call the model at all. It saves a deterministic “I couldn't find a relevant passage…” response; this keeps the model from hallucinating around an empty context.
 
