@@ -185,6 +185,10 @@ actor IndexingEngine {
                        candidate: candidate,
                        embeddingModel: embeddingsAvailable ? embeddingName : nil
                    ) {
+                    if existing.folderID != candidate.folderID {
+                        try Task.checkCancellation()
+                        try await store.reassignFile(id: existing.id, toFolderID: candidate.folderID)
+                    }
                     progress.filesProcessed += 1
                     progress.filesSkipped += 1
                     summary.skipped += 1
@@ -315,7 +319,6 @@ actor IndexingEngine {
         embeddingModel: String?
     ) -> Bool {
         guard existing.status == "indexed" else { return false }
-        guard existing.folderID == candidate.folderID else { return false }
         guard existing.fileSize == candidate.fileSize else { return false }
         guard abs(existing.modifiedAt.timeIntervalSince1970 - candidate.modifiedAt.timeIntervalSince1970) < 0.5 else {
             return false
