@@ -860,6 +860,40 @@ final class IndexStoreTests {
         #expect(hits.map { $0.file.id } == [match])
     }
 
+    @Test("Exact phrase is enforced through the actual search service")
+    func exactPhraseSearchServiceFiltersFallbacks() async throws {
+        let folder = try await store.addFolder(path: directory.path, bookmark: nil)
+        let matching = try await saveFile(
+            folderID: folder.id, name: "Evidence.txt", kind: .text,
+            text: "The thick fog covers the harbor."
+        )
+        let partialName = try await saveFile(
+            folderID: folder.id, name: "Fog.txt", kind: .text,
+            text: "The harbor is clear; nothing else here."
+        )
+        let service = SearchService(store: store)
+        // Deliberately invalid endpoint must not be consulted in exact mode.
+        let configured = InferenceConfiguration(
+            runtime: .ollama, endpoint: "invalid endpoint",
+            embeddingModel: "synthetic-model", chatModel: ""
+        )
+        var filters = SearchFilters()
+        filters.exactPhrase = true
+        let exact = await service.search(
+            query: "thick fog", filters: filters, configuration: configured
+        )
+        #expect(exact.hits.map { $0.file.id } == [matching])
+        #expect(!exact.semanticUsed)
+        #expect(exact.warning == nil)
+        // Ordinary search retains the model-free filename fallback.
+        var noModel = configured
+        noModel.embeddingModel = ""
+        let ordinary = await service.search(
+            query: "thick fog", filters: SearchFilters(), configuration: noModel
+        )
+        #expect(Set(ordinary.hits.map { $0.file.id }) == Set([matching, partialName]))
+    }
+
     @Test("Keyword, semantic, filename, and filtered search work together")
     func keywordSemanticAndFilenameSearch() async throws {
         let folder = try await store.addFolder(

@@ -50,7 +50,7 @@ Most "AI knowledge base" tools ask you to upload your work to someone else's com
 
 ### Search that handles both kinds of knowing
 
-- SQLite **FTS5** keyword search with snippets and exact-phrase mode.
+- SQLite **FTS5** keyword search with snippets. Exact-phrase mode matches the complete ordered token phrase in indexed content only; semantic model calls and filename fallback are disabled for that search. Ordinary search retains hybrid retrieval.
 - **Local embedding search** over normalized vectors, using cosine similarity.
 - **Reciprocal rank fusion** merges keyword and semantic results instead of letting one score scale dominate.
 - Question-style queries drop stop words for keyword matching, and semantic results keep only the cluster near the best vector match, so search stays focused instead of returning the whole library.
