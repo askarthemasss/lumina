@@ -248,7 +248,14 @@ enum FileScanner {
                 report.skipped += 1
                 continue
             }
-            guard let kind = SupportedFileTypes.kind(forExtension: ext, includeCode: includeCode) else {
+            // Build definitions such as Dockerfile and Makefile have no
+            // path extension. Recognize their names explicitly without
+            // allowing arbitrary extensionless files into the index.
+            let extensionlessBuildNames: Set<String> = ["dockerfile", "makefile"]
+            let lowerName = name.lowercased()
+            let fileType = ext.isEmpty && extensionlessBuildNames.contains(lowerName)
+                ? lowerName : ext
+            guard let kind = SupportedFileTypes.kind(forExtension: fileType, includeCode: includeCode) else {
                 report.unsupported += 1
                 continue
             }
