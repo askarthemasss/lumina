@@ -169,6 +169,7 @@ struct SearchView: View {
                 FilterChip(icon: "quote.bubble", title: "Exact phrase", isActive: exactPhrase)
             }
             .buttonStyle(.plain)
+            .help("Match the whole ordered phrase in indexed content; no semantic or filename fallback.")
 
             if hasActiveFilters {
                 Button {
@@ -349,6 +350,9 @@ struct SearchView: View {
             return model.hasIndexedContent
                 ? "Try a different folder or file type, or clear the filters."
                 : "Add a folder and finish the local model setup. Lumina will make documents, images, media, and code searchable."
+        }
+        if exactPhrase {
+            return "Try a different phrase or turn off Exact phrase to include semantic and filename matches."
         }
         return hasActiveFilters
             ? "Try removing a filter. Semantic search can help when the exact words differ."
