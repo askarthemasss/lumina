@@ -59,7 +59,7 @@ struct SearchService: Sendable {
         let (semantic, semanticError) = await semanticResult
         let filenameMatches = await filenameResult
 
-        let hasConfiguredEmbedding = !configuration.embeddingModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasConfiguredEmbedding = !filters.exactPhrase && !configuration.embeddingModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var warning: String?
         if let semanticError, hasConfiguredEmbedding {
             warning = "Semantic search is unavailable right now, so these are keyword matches. \(semanticError)"
@@ -294,6 +294,9 @@ struct SearchService: Sendable {
         filters: SearchFilters,
         configuration: InferenceConfiguration
     ) async -> ([SemanticMatch], String?) {
+        // Exact phrase is a content constraint, not merely a keyword boost.
+        // Do not issue a model request or merge nonmatching semantic results.
+        guard !filters.exactPhrase else { return ([], nil) }
         guard !configuration.embeddingModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return ([], "No embedding model is selected.")
         }
@@ -316,7 +319,9 @@ struct SearchService: Sendable {
     }
 
     private func loadFilenameMatches(query: String, filters: SearchFilters) async -> [IndexedFile] {
-        (try? await store.filenameMatches(query: query, filters: filters)) ?? []
+        // Filename matching uses token OR; it cannot satisfy an exact phrase.
+        guard !filters.exactPhrase else { return [] }
+        return (try? await store.filenameMatches(query: query, filters: filters)) ?? []
     }
 
     private func snippet(from text: String, query: String) -> String {
