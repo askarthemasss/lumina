@@ -590,6 +590,29 @@ final class IndexingPipelineTests {
         #expect(progress.phase == .idle)
     }
 
+    @Test("Scanner recognizes known extensionless build files only with code enabled")
+    func scannerRecognizesExtensionlessBuildFiles() async throws {
+        let root = directory.appendingPathComponent("BuildFiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for name in ["Dockerfile", "Makefile", "README", "keep.txt"] {
+            try "fixture content".write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let folder = try await store.addFolder(path: root.path, bookmark: nil)
+
+        let enabled = try FileScanner.scan(folder: folder, rules: ExclusionRules(),
+                                           maxFileSizeBytes: 1024, includeCode: true)
+        #expect(Set(enabled.candidates.filter { $0.kind == .code }.map(\.name)) == Set(["Dockerfile", "Makefile"]))
+        #expect(enabled.unsupported == 1)
+
+        let disabled = try FileScanner.scan(folder: folder, rules: ExclusionRules(),
+                                            maxFileSizeBytes: 1024, includeCode: false)
+        #expect(disabled.candidates.map(\.name) == ["keep.txt"])
+
+        let excluded = try FileScanner.scan(folder: folder, rules: ExclusionRules(userPatterns: ["Makefile"]),
+                                            maxFileSizeBytes: 1024, includeCode: true)
+        #expect(!excluded.candidates.contains { $0.name == "Makefile" })
+    }
+
     @Test("Scanner skips sensitive names, dependency folders, and excluded patterns")
     func scannerHonorsExclusions() async throws {
         let folderURL = directory.appendingPathComponent("Mixed", isDirectory: true)

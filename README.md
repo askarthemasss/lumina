@@ -88,7 +88,7 @@ Most "AI knowledge base" tools ask you to upload your work to someone else's com
 | Category | Extraction |
 | --- | --- |
 | Text, Markdown, JSON, YAML, config | UTF-8/UTF-16 text with encoding fallbacks |
-| Source code | Line-aware chunking that preserves line numbers for results |
+| Source code | Line-aware chunking that preserves line numbers for results, including extensionless `Dockerfile` and `Makefile` when code indexing is enabled |
 | PDF | PDFKit text; Vision OCR for scanned pages; first-page thumbnail |
 | Images | Vision OCR, image classification labels, and optional local chat-model captions |
 | DOC/DOCX/RTF/ODT | Native AppKit readers; DOCX also has an OOXML text fallback |
