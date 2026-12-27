@@ -153,7 +153,7 @@ The packaging script assembles a minimal `.app`, compiles the generated `.icns`,
 ./scripts/test.sh
 ```
 
-The suite uses **Swift Testing**: 59 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, Ollama/OpenAI-compatible streaming parsers, redirect rejection, compatible endpoint normalization, bounded grounding context, and Office archive order, limits and cancellation, premature inference EOF, installed-model verification, and typed XLSX cell resolution. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
+The suite uses **Swift Testing**: 61 deterministic tests plus four opt-in tests. It covers vector math, chunking, HTML extraction, model recommendations, loopback enforcement, Markdown block parsing, FTS query construction, keyword/semantic/filename search and filtering, notes/pins/conversations, reset/erase, the plain-text indexing pipeline, exclusion reconciliation, cancellation, conversation streaming ownership, Ollama/OpenAI-compatible streaming parsers, redirect rejection, compatible endpoint normalization, bounded grounding context, and Office archive order, limits and cancellation, premature inference EOF, installed-model verification, and typed XLSX cell resolution. With a full Xcode installation you can also press **⌘U**; the `Lumina` scheme includes the `LuminaTests` target, and CI runs both SwiftPM and `xcodebuild test`.
 
 To check the real onboarding path against Ollama on this Mac:
 
@@ -234,7 +234,7 @@ Enter the exact model identifiers your server reports. Lumina never accepts a no
 
 ### Models are optional for the first look
 
-Keyword indexing works as soon as you add a folder. If the embedding model is missing, Lumina records a warning and keeps the extracted text searchable. Install the model later and run **Index → Reindex Everything** to fill in vectors. Changing the embedding model always requires a reindex; the app detects old vectors and warns you.
+Keyword indexing starts automatically when you add an enabled folder with automatic indexing turned on, even before the local models are installed. Otherwise use **Index Now**. If the embedding model is missing, Lumina records a warning and keeps the extracted text searchable. Install the model later and run **Index → Reindex Everything** to fill in vectors. Changing the embedding model always requires a reindex; the app detects old vectors and warns you.
 
 ## How it works
 

@@ -127,7 +127,8 @@ final class AppModel {
     init(
         supportDirectory: URL? = nil,
         defaults: UserDefaults = .standard,
-        ragService: (any RAGServing)? = nil
+        ragService: (any RAGServing)? = nil,
+        embeddingService: (any IndexingEmbeddingServing)? = nil
     ) throws {
         let fileManager = FileManager.default
         let support = supportDirectory ?? fileManager.urls(
@@ -146,7 +147,8 @@ final class AppModel {
         self.store = store
         self.searchService = SearchService(store: store)
         self.ragService = ragService ?? RAGService(store: store)
-        self.indexer = IndexingEngine(store: store, thumbnailsDirectory: thumbs)
+        self.indexer = IndexingEngine(store: store, thumbnailsDirectory: thumbs,
+                                      embeddingService: embeddingService)
     }
 
     // MARK: Derived state
@@ -183,6 +185,14 @@ final class AppModel {
 
     var currentEmbeddingModelIsInstalled: Bool { isEmbeddingModelInstalled }
 
+    /// Keyword indexing does not require either local model. Only selected,
+    /// enabled folders are eligible, and background scans must not compete
+    /// with another indexing, model-download, or chat operation.
+    private var canAutoIndex: Bool {
+        settings.autoIndexEnabled && !isResettingData && !isIndexing &&
+        !isPullingModels && !isStreaming && folders.contains(where: \.isEnabled)
+    }
+
     // MARK: Bootstrap
 
     func bootstrap() async {
@@ -195,8 +205,8 @@ final class AppModel {
         await refreshTimeline()
         startAutoScanLoop()
 
-        if settings.autoIndexEnabled, !folders.isEmpty, isFullyConfigured {
-            startIndexing(force: false)
+        if canAutoIndex {
+            startIndexing(force: false, userInitiated: false)
         }
     }
 
@@ -206,16 +216,11 @@ final class AppModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
                 guard let self, !Task.isCancelled else { return }
-                guard self.settings.autoIndexEnabled,
-                      !self.isIndexing,
-                      !self.isPullingModels,
-                      !self.isStreaming,
-                      !self.folders.isEmpty,
-                      self.isFullyConfigured else { continue }
+                guard self.canAutoIndex else { continue }
                 let interval = TimeInterval(self.settings.autoScanMinutes * 60)
                 let last = self.lastIndexCompletedAt ?? .distantPast
                 if Date().timeIntervalSince(last) >= interval {
-                    self.startIndexing(force: false)
+                    self.startIndexing(force: false, userInitiated: false)
                 }
             }
         }
@@ -420,8 +425,8 @@ final class AppModel {
             await refreshFolders()
             await refreshStats()
             infoMessage = "Added \(url.lastPathComponent)."
-            if isFullyConfigured, settings.autoIndexEnabled {
-                startIndexing(force: false)
+            if canAutoIndex {
+                startIndexing(force: false, userInitiated: false)
             }
         } catch {
             present(error, title: "Couldn't add folder")
@@ -445,8 +450,8 @@ final class AppModel {
         do {
             try await store.setFolderEnabled(folder.id, enabled: enabled)
             await refreshFolders()
-            if enabled, isFullyConfigured, settings.autoIndexEnabled {
-                startIndexing(force: false)
+            if enabled, canAutoIndex {
+                startIndexing(force: false, userInitiated: false)
             }
         } catch {
             present(error, title: "Couldn't update folder")

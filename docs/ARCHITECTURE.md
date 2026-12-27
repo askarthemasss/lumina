@@ -310,7 +310,7 @@ One accent color is selected in Settings and applied via `.tint` and `.accentCol
 1. `main` runs `LuminaApp`; `@NSApplicationDelegateAdaptor` installs `AppDelegate`.
 2. `AppDelegate.applicationDidFinishLaunching` creates `AppEnvironment.shared`, which creates `AppModel` and its services. If the database cannot open, a `StartupFailureView` is shown instead.
 3. The main window is built with `RootView`, the model, settings, tint, and preferred color scheme.
-4. `AppModel.bootstrap` refreshes setup, folders, stats, library, timeline, and conversations. It starts an automatic scan only when auto-indexing is enabled, at least one folder exists, and the runtime is reachable with both configured models installed (`isFullyConfigured`). The polling loop repeats that check on its interval.
+4. `AppModel.bootstrap` refreshes setup, folders, stats, library, timeline, and conversations. It starts an automatic scan only when auto-indexing is enabled, at least one selected folder is enabled, and no indexing, model-download, chat, or data-reset operation is underway. The polling loop repeats that check on its interval. Keyword indexing does not require the runtime or either model to be ready.
 5. Closing the window orders it out; the app and its state remain alive. Reopening from the dock, menu, or Quick Search reuses the same window.
 6. Quitting ends the process and any running tasks. The database uses WAL mode, so an interrupted session is recovered on the next launch. There is no background agent.
 

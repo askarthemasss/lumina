@@ -437,7 +437,7 @@ struct SetupGuideView: View {
                         .disabled(model.isIndexing)
                     }
 
-                    if model.hasFolders, model.isFullyConfigured, settings.autoIndexEnabled {
+                    if model.hasFolders, settings.autoIndexEnabled {
                         Text("Indexing starts automatically after a folder is added.")
                             .font(LuminaType.caption)
                             .foregroundStyle(Palette.tertiary)
