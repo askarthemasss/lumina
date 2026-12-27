@@ -1865,3 +1865,87 @@ struct OfficePackageTests {
         }
     }
 }
+
+
+@MainActor
+@Suite("Embedding model coverage")
+struct EmbeddingModelCoverageTests {
+    @Test("Mixed or differently cased stored identifiers require reindexing")
+    func mixedModels() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaModelCoverage-\(UUID().uuidString)", isDirectory: true)
+        let suite = "LuminaModelCoverage.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let model = try AppModel(supportDirectory: directory, defaults: defaults)
+        model.settings.embeddingModel = "embeddinggemma:latest"
+        #expect(!model.embeddingModelMismatch)
+        model.stats.embeddedChunkCount = 2
+        model.indexedEmbeddingModels = ["embeddinggemma"]
+        #expect(!model.embeddingModelMismatch)
+        model.indexedEmbeddingModels = ["embeddinggemma", "old-model"]
+        #expect(model.embeddingModelMismatch)
+        model.indexedEmbeddingModels = ["EmbeddingGemma"]
+        #expect(model.embeddingModelMismatch)
+    }
+}
+
+
+@MainActor
+@Suite("Keyword-only automatic indexing")
+struct KeywordAutomaticIndexingTests {
+    @Test("Adding a folder automatically indexes text without installed models and respects opt-out")
+    func autoIndexesWithoutModels() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaAutoIndex-\(UUID().uuidString)", isDirectory: true)
+        let sourceDirectory = directory.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try "Synthetic lighthouse notes.".write(
+            to: sourceDirectory.appendingPathComponent("Notes.txt"),
+            atomically: true, encoding: .utf8
+        )
+        let suite = "LuminaAutoIndex.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let model = try AppModel(supportDirectory: directory.appendingPathComponent("Support"),
+                                 defaults: defaults, embeddingService: NoEmbeddingService())
+        #expect(!model.isFullyConfigured)
+        model.settings.autoIndexEnabled = false
+        await model.addFolder(url: sourceDirectory)
+        #expect(!model.isIndexing)
+        #expect(model.lastIndexSummary == nil)
+        let folder = try #require(model.folders.first)
+        await model.setFolderEnabled(folder, enabled: false)
+        model.settings.autoIndexEnabled = true
+        await model.setFolderEnabled(folder, enabled: true)
+        for _ in 0..<300 {
+            if !model.isIndexing, model.stats.fileCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.lastIndexSummary?.processed == 1)
+        #expect(model.stats.fileCount == 1)
+        #expect(model.stats.embeddedChunkCount == 0)
+        let store = try IndexStore(databaseURL: model.dataDirectory.appendingPathComponent("lumina.sqlite"))
+        let hits = try await store.keywordSearch(query: "lighthouse", filters: SearchFilters())
+        #expect(hits.count == 1)
+        // A second newly selected folder should trigger the same automatic path.
+        let second = directory.appendingPathComponent("More", isDirectory: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        try "Synthetic searchable harbor.".write(
+            to: second.appendingPathComponent("More.txt"), atomically: true, encoding: .utf8
+        )
+        await model.addFolder(url: second)
+        for _ in 0..<300 {
+            if !model.isIndexing, model.stats.fileCount == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.stats.fileCount == 2)
+        #expect(model.stats.embeddedChunkCount == 0)
+    }
+}
