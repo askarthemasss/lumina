@@ -82,6 +82,21 @@ struct TextChunkerTests {
         #expect(chunks.first?.page == 7)
     }
 
+    @Test("HTML reader drops greater-than signs inside quoted tag attributes")
+    func htmlReaderDropsQuotedAttributes() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaHTML-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("attribute.html")
+        let html = """
+        <p title="a > b">Visible first</p>
+        <p data-label='x > y'>Visible second</p>
+        """
+        try html.write(to: url, atomically: true, encoding: .utf8)
+        #expect(try HTMLTextReader.read(url: url) == "Visible first\nVisible second")
+    }
+
     @Test("HTML reader removes scripts, styles, and the head")
     func htmlReaderRemovesScriptsAndHead() throws {
         let directory = FileManager.default.temporaryDirectory

@@ -149,7 +149,7 @@ enum HTMLTextReader {
         text = text
             .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
             .replacingOccurrences(of: "(?i)</(p|div|li|h[1-6]|tr|section|article)>", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "(?s)<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?s)<(?:[^>"']|"[^"]*"|'[^']*')+>"#, with: " ", options: .regularExpression)
         let entities = [
             "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
             "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&mdash;": "—",
