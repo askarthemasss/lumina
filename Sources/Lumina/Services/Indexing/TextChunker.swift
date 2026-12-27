@@ -149,16 +149,28 @@ enum HTMLTextReader {
         text = text
             .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
             .replacingOccurrences(of: "(?i)</(p|div|li|h[1-6]|tr|section|article)>", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "(?s)<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?s)<(?:[^>"']|"[^"]*"|'[^']*')+>"#, with: " ", options: .regularExpression)
         let entities = [
             "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
             "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&mdash;": "—",
             "&ndash;": "–", "&hellip;": "…", "&rsquo;": "’", "&lsquo;": "‘",
             "&ldquo;": "“", "&rdquo;": "”"
         ]
-        for (entity, replacement) in entities {
-            text = text.replacingOccurrences(of: entity, with: replacement)
+        // Match the original escaped text once. Sequential replacements
+        // over a Dictionary can decode nested literals differently depending
+        // on iteration order (for example &amp;lt; must stay &lt;).
+        let entityPattern = entities.keys.sorted()
+            .map { NSRegularExpression.escapedPattern(for: $0) }
+            .joined(separator: "|")
+        let regex = try NSRegularExpression(pattern: entityPattern)
+        let original = text as NSString
+        let decoded = NSMutableString(string: text)
+        let range = NSRange(location: 0, length: original.length)
+        for match in regex.matches(in: text, range: range).reversed() {
+            if let replacement = entities[original.substring(with: match.range)] {
+                decoded.replaceCharacters(in: match.range, with: replacement)
+            }
         }
-        return TextChunker.normalizedWhitespace(text)
+        return TextChunker.normalizedWhitespace(decoded as String)
     }
 }
