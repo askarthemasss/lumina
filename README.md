@@ -238,20 +238,56 @@ Keyword indexing starts automatically when you add an enabled folder with automa
 
 ## How it works
 
-```text
-Folders ──► FileScanner ──► ContentExtractor ──► TextChunker ──► embeddings
-                                                                  │
-                                                                  ▼
-                                             SQLite: files + chunks + FTS5 + vectors
-                                                                  │
-                     ┌────────────────────────────────────────────┴─────────────┐
-                     ▼                                                          ▼
-            FTS5 keyword search                                    local cosine similarity
-                     └──────────────────────► RRF ◄─────────────────────────────┘
-                                               │
-                                               ▼
-                                     passages + citations ──► local chat model
+```mermaid
+flowchart TB
+    accTitle: Lumina local indexing and retrieval architecture
+    accDescr: Chosen folders are scanned and extracted locally; passages and optional embeddings enter SQLite. FTS5 and cosine search fuse results, which ground citations and local model answers.
+    subgraph MAC["On your Mac"]
+        UI["SwiftUI · AppKit<br/>Search · Ask · Library · Quick Search"]
+        MODEL["AppModel<br/>MainActor observable state"]
+        FOLDERS["Selected folders<br/>Originals remain unchanged"]
+        SCAN["FileScanner · ContentExtractor<br/>PDFKit · Vision · optional Speech"]
+        CHUNK["TextChunker<br/>Passages and source locators"]
+        DB[("SQLite<br/>FTS5 · metadata · Float32 vectors")]
+        KW["FTS5 keyword + filename matches"]
+        SEM["Cosine vector search"]
+        RRF["Reciprocal rank fusion<br/>Deduplicate per file"]
+        RAG["RAGService<br/>Bounded passages and citations"]
+        INFER["LocalInferenceClient<br/>Loopback-only HTTP(S)"]
+        LLM["Local model runtime<br/>Ollama or compatible server"]
+        UI <--> MODEL
+        MODEL --> SCAN
+        FOLDERS --> SCAN --> CHUNK --> DB
+        CHUNK -->|"Optional embeddings"| INFER
+        INFER -->|"Vectors"| DB
+        MODEL --> KW
+        MODEL --> SEM
+        DB --> KW
+        DB --> SEM
+        KW --> RRF
+        SEM --> RRF
+        RRF --> MODEL
+        RRF --> RAG
+        RAG <--> INFER
+        INFER <--> LLM
+        RAG -->|"Streamed answer and citations"| MODEL
+    end
 ```
+
+**Index and ask:** selected files → local extraction and chunking → keyword index and optional vectors → fused retrieval → bounded citation-aware prompt → streamed local answer. Without models, keyword indexing and browsing still work.
+
+### Technology stack
+
+| Layer | Technology | Responsibility |
+| --- | --- | --- |
+| Platform and UI | macOS 14+ · Swift 6 · SwiftUI · AppKit · Carbon | Native windows, views and global Quick Search |
+| State and concurrency | Swift actors · `@MainActor` · `Sendable` | Observable UI state, isolated services and cooperative cancellation |
+| Persistence and retrieval | SQLite C API · FTS5 · Float32 BLOBs · cosine similarity · RRF | Local metadata, text, vectors, notes, conversations and hybrid ranking |
+| Extraction and media | PDFKit · Vision · AVFoundation · Speech (optional) | Document text, OCR, thumbnails and on-device transcription |
+| Inference | URLSession · Ollama / OpenAI-compatible local runtime | Embeddings and streamed chat over loopback only; runtime and models are installed separately |
+| Build and verification | SwiftPM · XcodeGen · Xcode · Swift Testing · GitHub Actions | Native build/test, source-generated Xcode project, separately approved release |
+
+See [Package.swift](Package.swift), [project.yml](project.yml), and [architecture details](docs/ARCHITECTURE.md) for the source of truth.
 
 - **Storage:** one SQLite database with FTS5, Float32 embedding BLOBs, and metadata. No external database server.
 - **Retrieval:** keyword and semantic candidates are fused with reciprocal rank fusion (`k = 60`), then deduplicated to the best passage per file.
