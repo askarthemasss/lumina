@@ -56,7 +56,7 @@ Most "AI knowledge base" tools ask you to upload your work to someone else's com
 - Question-style queries drop stop words for keyword matching, and semantic results keep only the cluster near the best vector match, so search stays focused instead of returning the whole library.
 - Filters for content type, folder, and modification date.
 - File-name matches and verbatim query bonuses for invoice numbers, error codes, and proper names.
-- A preview pane that shows the extracted passages behind each result, with page and line locators where available.
+- A preview pane that shows the extracted passages behind each result, with page and line locators where available. Use **Copy Path** on the selected result to copy its local file path to the clipboard without opening the Library or sending the path elsewhere.
 - Global Quick Search (**⇧⌘Space**) and an in-app palette (**⌘K**).
 
 ### Grounded answers with citations

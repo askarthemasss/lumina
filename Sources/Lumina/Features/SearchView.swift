@@ -563,6 +563,16 @@ private struct SearchPreviewPane: View {
                 }
                 .buttonStyle(.secondaryAction)
                 .help("Reveal in Finder")
+                .accessibilityLabel("Reveal in Finder")
+
+                Button {
+                    FileActions.copyPath(hit.file)
+                } label: {
+                    Label("Copy Path", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.secondaryAction)
+                .help("Copy the selected file’s local path to the clipboard")
+                .accessibilityLabel("Copy selected file path")
             }
         }
     }
