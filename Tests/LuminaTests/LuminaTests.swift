@@ -1865,3 +1865,30 @@ struct OfficePackageTests {
         }
     }
 }
+
+
+@MainActor
+@Suite("Embedding model coverage")
+struct EmbeddingModelCoverageTests {
+    @Test("Mixed or differently cased stored identifiers require reindexing")
+    func mixedModels() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminaModelCoverage-\(UUID().uuidString)", isDirectory: true)
+        let suite = "LuminaModelCoverage.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let model = try AppModel(supportDirectory: directory, defaults: defaults)
+        model.settings.embeddingModel = "embeddinggemma:latest"
+        #expect(!model.embeddingModelMismatch)
+        model.stats.embeddedChunkCount = 2
+        model.indexedEmbeddingModels = ["embeddinggemma"]
+        #expect(!model.embeddingModelMismatch)
+        model.indexedEmbeddingModels = ["embeddinggemma", "old-model"]
+        #expect(model.embeddingModelMismatch)
+        model.indexedEmbeddingModels = ["EmbeddingGemma"]
+        #expect(model.embeddingModelMismatch)
+    }
+}

@@ -173,8 +173,10 @@ final class AppModel {
 
     var embeddingModelMismatch: Bool {
         guard stats.embeddedChunkCount > 0 else { return false }
-        let current = LocalInferenceClient.canonicalModelName(settings.embeddingModel).lowercased()
-        return !indexedEmbeddingModels.contains { LocalInferenceClient.canonicalModelName($0).lowercased() == current }
+        let current = LocalInferenceClient.canonicalModelName(settings.embeddingModel)
+        // Semantic search compares persisted identifiers exactly. Warn even
+        // when some, but not all, stored vectors use the selected model.
+        return indexedEmbeddingModels.contains { $0 != current }
     }
 
     var hasIndexedContent: Bool { stats.fileCount > 0 }
